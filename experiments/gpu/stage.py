@@ -48,15 +48,16 @@ def _prepare_megatron(p, device, precision):
         pipeline_model_parallel_size=t["pp"],
         context_parallel_size=t["cp"],
         expert_model_parallel_size=t["ep"],
+        expert_tensor_parallel_size=1,
     )
     model_parallel_cuda_manual_seed(p["seed"])
     m, moe = p["model"], p["moe"]
-    if t["pp"] > 1:
-        raise NotImplementedError("Megatron pipeline stages need separate forward scheduling; PP variants are not qualified")
+    if t["pp"] > 2:
+        raise NotImplementedError("only two-stage Megatron pipeline scheduling is qualified")
     if t["cp"] > 1:
         raise NotImplementedError("Context-parallel input layout needs an explicitly qualified path")
-    if t["ep"] > 1:
-        raise NotImplementedError("Expert-parallel path not yet qualified")
+    if t["ep"] > 1 and not m.get("num_layers"):
+        raise ValueError("Expert parallelism requires a valid MoE model")
     dtype = _dtype(torch, precision)
     cfg = TransformerConfig(
         num_layers=m["num_layers"], hidden_size=m["hidden_size"],
@@ -67,12 +68,16 @@ def _prepare_megatron(p, device, precision):
         normalization=m["normalization"], layernorm_epsilon=m["layernorm_epsilon"],
         add_bias_linear=m["add_bias_linear"],
         num_moe_experts=moe["num_experts"] or None, moe_router_topk=moe["topk"],
+        moe_token_dispatcher_type="alltoall" if t["ep"] > 1 else "allgather",
     )
     model = GPTModel(
         config=cfg,
         transformer_layer_spec=get_gpt_layer_local_spec(cfg.num_moe_experts, False),
         vocab_size=m["vocab_size"], max_sequence_length=m["max_position_embeddings"],
         parallel_output=True,
+        pre_process=parallel_state.is_pipeline_first_stage(),
+        post_process=parallel_state.is_pipeline_last_stage(),
+        share_embeddings_and_output_weights=False,
     ).to(device)
     if precision != "fp32":
         from megatron.core.transformer.module import Float16Module
@@ -208,6 +213,47 @@ def _save_component_trace(samples, *, stage_output, stage_records, phase, step, 
     return {"components": sorted(samples), "component_metrics_count": len(metrics)}
 
 
+def _pipeline_forward_backward(model, tokens, labels, pos, mask, p, *, device):
+    """Two-stage Megatron pipeline schedule with explicit gradient transport.
+
+    Stage zero retains the forward graph; last stage receives detached
+    activations requiring gradients. It sends their VJP back to stage zero.
+    Each rank updates only its local layers in the surrounding optimizer step.
+    """
+    import torch
+    import torch.distributed as dist
+    from megatron.core import parallel_state
+
+    if p["parallel"]["pp"] != 2 or p["parallel"]["tp"] != 1 or p["parallel"]["cp"] != 1 or p["parallel"]["ep"] != 1:
+        raise NotImplementedError("the two-stage manual schedule requires TP=CP=EP=1")
+    if parallel_state.is_pipeline_first_stage():
+        activation = model(input_ids=tokens, position_ids=pos, attention_mask=mask)
+        if not torch.is_tensor(activation) or not activation.requires_grad:
+            raise RuntimeError("Megatron first pipeline stage did not return differentiable activations")
+        dist.send(activation.detach().contiguous(), dst=parallel_state.get_pipeline_model_parallel_next_rank())
+        gradient = torch.empty_like(activation)
+        dist.recv(gradient, src=parallel_state.get_pipeline_model_parallel_next_rank())
+        activation.backward(gradient)
+        loss_value = torch.zeros(1, device=device, dtype=torch.float32)
+    else:
+        shape = (p["model"]["seq_length"], p["training"]["micro_batch_size"], p["model"]["hidden_size"])
+        dtype = _dtype(torch, p["training"]["precision"])
+        activation = torch.empty(shape, device=device, dtype=dtype)
+        dist.recv(activation, src=parallel_state.get_pipeline_model_parallel_prev_rank())
+        activation.requires_grad_()
+        model.set_input_tensor(activation)
+        values = model(input_ids=None, position_ids=pos, attention_mask=mask, labels=labels)
+        loss = values.float().mean()
+        loss.backward()
+        if activation.grad is None:
+            raise RuntimeError("Megatron pipeline did not propagate gradient to input tensor")
+        dist.send(activation.grad.detach().contiguous(), dst=parallel_state.get_pipeline_model_parallel_prev_rank())
+        loss_value = loss.detach().float().view(1)
+    dist.broadcast(loss_value, src=parallel_state.get_pipeline_model_parallel_last_rank(),
+                   group=parallel_state.get_pipeline_model_parallel_group())
+    return loss_value
+
+
 def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: Path) -> dict:
     import torch
     import torch.distributed as dist
@@ -252,13 +298,23 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     if p["variant_name"] != "ancestor" and not shared_path.exists():
         raise RuntimeError("missing ancestor native weight; first run ancestor for " + framework)
 
+    training = p["training"]
+    def make_optimizer(trainable):
+        return torch.optim.AdamW(
+            trainable.parameters(),
+            lr=training["learning_rate"],
+            weight_decay=training["weight_decay"],
+            betas=(training["adam_beta1"], training["adam_beta2"]),
+            eps=training["adam_eps"],
+        )
+
     if framework == "pytorch-native":
         model = model.to(device)
         if world_size > 1:
             dist.init_process_group("nccl")
             from torch.nn.parallel import DistributedDataParallel
             model = DistributedDataParallel(model, device_ids=[local_rank])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=p["training"]["learning_rate"], weight_decay=p["training"]["weight_decay"])
+        optimizer = make_optimizer(model)
         if p["training"]["precision"] == "fp16":
             scaler = torch.amp.GradScaler("cuda")
             backward = lambda loss: scaler.scale(loss).backward()
@@ -285,7 +341,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             "bf16": {"enabled": p["training"]["precision"] == "bf16"},
             "fp16": {"enabled": p["training"]["precision"] == "fp16"},
         }
-        optimizer = torch.optim.AdamW(model.parameters(), lr=p["training"]["learning_rate"], weight_decay=p["training"]["weight_decay"])
+        optimizer = make_optimizer(model)
         model, optimizer, _, _ = deepspeed.initialize(
             model=model, model_parameters=model.parameters(), optimizer=optimizer, config=ds
         )
@@ -293,12 +349,12 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     elif framework == "transformers-accelerate":
         from accelerate import Accelerator
         accelerator = Accelerator(mixed_precision="no" if p["training"]["precision"] == "fp32" else p["training"]["precision"])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=p["training"]["learning_rate"], weight_decay=p["training"]["weight_decay"])
+        optimizer = make_optimizer(model)
         model, optimizer = accelerator.prepare(model, optimizer)
         backward, optimizer_step = accelerator.backward, optimizer.step
         device = accelerator.device
     elif framework == "megatron-core":
-        optimizer = torch.optim.AdamW(model.parameters(), lr=p["training"]["learning_rate"], weight_decay=p["training"]["weight_decay"])
+        optimizer = make_optimizer(model)
         backward, optimizer_step = lambda loss: loss.backward(), optimizer.step
     else:
         raise ValueError("unsupported framework " + framework)
@@ -337,7 +393,10 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         # at its first embedding output and record the distinct insertion site.
         perturb_site = "Megatron word embedding output"
         model_core = model.module if hasattr(model, "module") else model
-        hook = model_core.embedding.register_forward_hook(lambda _m, _a, out: out + eps)
+        if getattr(model_core, "embedding", None) is not None:
+            # With pipeline parallelism only the first stage owns embeddings.
+            # Its perturbed activation is transmitted to the last stage.
+            hook = model_core.embedding.register_forward_hook(lambda _m, _a, out: out + eps)
     torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
     m = p["model"]
@@ -345,7 +404,12 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     for step in range(p["steps"]):
         component_samples.clear()
         generator = torch.Generator(device=device)
-        generator.manual_seed(p["seed"] + step * 997 + rank)
+        if framework == "megatron-core":
+            from megatron.core import parallel_state
+            sample_rank = parallel_state.get_data_parallel_rank()
+        else:
+            sample_rank = rank
+        generator.manual_seed(p["seed"] + step * 997 + sample_rank)
         tokens = torch.randint(2, m["vocab_size"], (p["training"]["micro_batch_size"], m["seq_length"]), generator=generator, device=device)
         labels = tokens.detach().clone()
         optimizer.zero_grad(set_to_none=True)
@@ -353,9 +417,13 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         if framework == "megatron-core":
             position_ids = torch.arange(m["seq_length"], device=device).unsqueeze(0).expand(tokens.size(0), -1)
             attention_mask = torch.triu(torch.ones((1, 1, m["seq_length"], m["seq_length"]), device=device, dtype=torch.bool), diagonal=1)
-            outputs = model(input_ids=tokens, position_ids=position_ids, attention_mask=attention_mask, labels=labels)
-            loss = outputs.float().mean()
-            probe = loss.detach().float().reshape(1)
+            if p["parallel"]["pp"] == 2:
+                loss = _pipeline_forward_backward(model, tokens, labels, position_ids, attention_mask, p, device=device)
+                probe = loss.detach().float().reshape(1)
+            else:
+                outputs = model(input_ids=tokens, position_ids=position_ids, attention_mask=attention_mask, labels=labels)
+                loss = outputs.float().mean()
+                probe = loss.detach().float().reshape(1)
         else:
             from contextlib import nullcontext
             inner = _identity(model)
@@ -372,7 +440,16 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                     outputs = model(input_ids=tokens, labels=labels, use_cache=False)
                 loss = outputs.loss
             probe = outputs.logits.detach().float().reshape(-1)[:64]
-        backward(loss)
+        if not (framework == "megatron-core" and p["parallel"]["pp"] == 2):
+            backward(loss)
+        if framework == "megatron-core" and p["parallel"]["dp"] > 1:
+            from megatron.core import parallel_state
+            group = parallel_state.get_data_parallel_group()
+            size = parallel_state.get_data_parallel_world_size()
+            for weight in model.parameters():
+                if weight.grad is not None:
+                    dist.all_reduce(weight.grad, op=dist.ReduceOp.SUM, group=group)
+                    weight.grad.div_(size)
         grad = next((q.grad for q in model.parameters() if q.grad is not None), None)
         grad_max = float(grad.detach().abs().max().item()) if grad is not None else None
         optimizer_step()
