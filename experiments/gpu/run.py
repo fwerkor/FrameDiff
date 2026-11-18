@@ -234,7 +234,8 @@ def execute(*, frameworks: list[str], selected_models: list[str], requested_vari
             all_variants: bool, scale: str, steps: int, seed: int, epsilon: float,
             output_root: Path, records_root: Path, python_exec: str, timeout: int,
             dry_run: bool, resume: bool, trace_components: bool = False,
-            max_variants: int | None = None) -> list[dict]:
+            max_variants: int | None = None,
+            no_ancestor: bool = False, skip_analysis: bool = False) -> list[dict]:
     results = []
     output_root = output_root.resolve()
     records_root = records_root.resolve()
@@ -242,7 +243,9 @@ def execute(*, frameworks: list[str], selected_models: list[str], requested_vari
         raise ValueError("output and records directories must be distinct")
     for model in selected_models:
         possible = variants(model)
-        subset = possible if all_variants else list(dict.fromkeys(["ancestor", *requested_variants]))
+        subset = possible if all_variants else list(dict.fromkeys(([] if no_ancestor else ["ancestor"]) + requested_variants))
+        if no_ancestor:
+            subset = [v for v in subset if v != "ancestor"]
         invalid = set(subset) - set(possible)
         if invalid:
             raise ValueError("unknown variant for %s: %s" % (model, invalid))
@@ -276,12 +279,13 @@ def execute(*, frameworks: list[str], selected_models: list[str], requested_vari
                                        dry_run=dry_run, resume=resume)
                     results.append(item)
                     print("%s %s/%s/%s: %s" % (item["status"], model, v, stage, item.get("reason", "")), flush=True)
-                _write_analysis(records_root, results, meta={
-                    "frameworks": frameworks, "models": selected_models,
-                    "steps": steps, "seed": seed, "perturb_eps": epsilon, "scale": scale,
-                    "output_root": str(output_root), "records_root": str(records_root),
-                    "dry_run": dry_run,
-                })
+                if not skip_analysis:
+                    _write_analysis(records_root, results, meta={
+                        "frameworks": frameworks, "models": selected_models,
+                        "steps": steps, "seed": seed, "perturb_eps": epsilon, "scale": scale,
+                        "output_root": str(output_root), "records_root": str(records_root),
+                        "dry_run": dry_run,
+                    })
     return results
 
 def main() -> int:
@@ -291,6 +295,8 @@ def main() -> int:
     parser.add_argument("--models", dest="selected_models", default="qwen2", help="all or comma-separated models")
     parser.add_argument("--variants", default="", help="extra comma-separated variant names; ancestor always included")
     parser.add_argument("--all-variants", action="store_true")
+    parser.add_argument("--no-ancestor", action="store_true", help="scheduler-only: run selected variant without rerunning ancestor")
+    parser.add_argument("--skip-analysis", action="store_true", help="scheduler-only: avoid concurrent writes to shared summary")
     parser.add_argument("--max-variants", type=int)
     parser.add_argument("--scale", choices=["paper", "smoke"], default="paper")
     parser.add_argument("--steps", type=int, default=1)
@@ -328,7 +334,8 @@ def main() -> int:
         seed=args.seed, epsilon=args.epsilon, output_root=args.output_root,
         records_root=args.records_root, python_exec=args.python, timeout=args.timeout,
         dry_run=args.dry_run, resume=args.resume, trace_components=args.trace_components,
-        max_variants=args.max_variants,
+        max_variants=args.max_variants, no_ancestor=args.no_ancestor,
+        skip_analysis=args.skip_analysis,
     )
     return int(any(x["status"] == "FAILED" for x in results))
 
