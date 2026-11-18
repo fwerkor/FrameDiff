@@ -119,14 +119,25 @@ checkpoints and all architecture-specific optimizations have not been validated.
 
 Megatron-Core retains a native GPTModel mapping for Qwen2, Llama-family and
 Mixtral; it does not substitute the GPTModel for Baichuan2/Grok1/DeepSeek-V3.
-On two RTX3090s, Megatron TP=2, PP=2, DP=2 and Mixtral EP=2 each passed
-baseline plus perturbed training. CP=2 remains unsupported: the installed
-native attention backend requires CP=1, and the Transformer Engine backend
-is not available as a compatible binary in this environment.
+On two RTX3090s, Megatron TP=2, PP=2, DP=2, Mixtral EP=2, and now
+**Qwen2 CP=2** have passed reduced-model baseline plus perturbed training.
+The CP implementation uses a local differentiable PyTorch SDPA all-gather of
+KV with Megatron double-ended context partitioning and absolute causal
+attention masks, avoiding an unavailable Transformer Engine binary.
+The CP operator has also passed a two-process forward/gradient equality test
+against whole-sequence SDPA. CP=2 is qualified at two-card smoke scale only,
+with TP=PP=EP=1; 4/8-card mixed topology and paper-scale results require
+their own acceptance tests.
 
-A static audit of 546 original prepared variants flags 194 per framework as
-potentially executable on PyTorch, DeepSpeed and Accelerate, and 92 on
-Megatron. These are static mappings, NOT counts of passed numerical tests.
+The complete offline manifest audits 546 original prepared input directories
+(534 mutation directories + 12 ancestors) across four GPU stacks:
+**2,184 logical training jobs** and **4,368 baseline/perturb stages**.
+Of the jobs, 661 have a current native implementation mapping (189 each
+on PyTorch, DeepSpeed and Accelerate, 94 on Megatron-Core); 1,523
+are reported UNSUPPORTED. These are static mappings and NOT counts of
+completed numerical tests. The ICSE manuscript's 518 valid variants have
+not yet been reconciled with the original 534 prepared mutation directories;
+the manifest does not guess which 16 were excluded.
 Other original variants remain UNSUPPORTED rather than silently ignored.
 
 ## Resource-aware GPU campaign scheduler
@@ -149,9 +160,23 @@ to a Python interpreter and optional PYTHONPATH. Example:
       "transformers-accelerate": {"python": "/env/accelerate/bin/python"}
     }
 
-Example CLI from repository root:
+### Prepare the eight-card manifest without using GPUs
 
-    python -m experiments.gpu.scheduler       --models all --frameworks all --all-variants       --scale smoke --steps 2 --gpus 0,1,2,3 --workers 2       --framework-env /path/to/framework-env.json       --output-root /workspace/framegpu-smoke/output       --records-root /workspace/framegpu-smoke/records --resume
+    python -m experiments.gpu.manifest --all-variants --scale paper       --gpus 0,1,2,3,4,5,6,7 --workers 2       --output /workspace/framegpu-paper/preflight/manifest.json       --summary /workspace/framegpu-paper/preflight/summary.md
+
+Then verify scheduling against that frozen manifest without launching jobs:
+
+    python -m experiments.gpu.scheduler       --frozen-manifest /workspace/framegpu-paper/preflight/manifest.json       --dry-run       --output-root /workspace/framegpu-paper/output       --records-root /workspace/framegpu-paper/records
+
+### Start only after the eight A6000s are released for exclusive use
+
+    python -m experiments.gpu.scheduler       --frozen-manifest /workspace/framegpu-paper/preflight/manifest.json       --framework-env /path/to/framework-env.json       --output-root /workspace/framegpu-paper/output       --records-root /workspace/framegpu-paper/records --resume
+
+The scheduler checks nvidia-smi occupancy before allocating GPUs, reserves
+disjoint device subsets for concurrent tasks and refuses unexpected device
+memory use unless --allow-busy was explicitly supplied. Never run this on
+another person's occupied server. The full code/input SHA fingerprint,
+manifest SHA fingerprint and stage runtime environments are preserved.
 
 For a paper-scale campaign, select --scale paper with SEPARATE output and
 records roots. The tool writes campaign_plan.json, scheduler_status.json,
@@ -168,7 +193,46 @@ records/analysis/. Failure or unsupported status is not evidence of success.
 - Full 546-variant paper-scale evaluation is NOT completed.
 - Distinct framework graphs, initial weights and operator boundaries must be
   matched before drawing cross-framework numerical-equivalence conclusions.
-- CP=2, specialized native Megatron Baichuan/Grok variants, and combined
-  distributed topologies require separate implementation and qualification.
+- CP=2 passed Qwen2 2x3090 smoke with pure PyTorch SDPA; paper-scale, CP/TP
+  combinations, specialized Megatron Baichuan/Grok variants and eight-GPU
+  topology need separate qualification.
 - The CUDA operator-level reproduction uses PyTorch's operator registry and
   must not be counted as four independent operator-level implementations.
+
+
+## Reproducible stage metadata
+
+Every successful stage stores runtime_environment.json in
+records/<model>/<variant>/<framework>-<phase>/, including exact Python,
+torch, CUDA, device, framework package, input-file SHA and code SHA values.
+A stage refuses to execute a profile when the source code or original YAML/JSON
+has changed after its manifest was frozen. Resume does not accept a bare
+status=PASS without the corresponding output and metrics files.
+
+The full results retain historical output/, records/ and res/ levels. The
+CUDA campaign is a distinct experiment and cannot be merged numerically
+with uncalibrated Ascend PTA/MSA observations.
+
+## CPU-only coverage preflight
+
+For early detection of architecture/shape problems before allocating the
+eight A6000 cards, run:
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m experiments.gpu.validate_models \
+  --models all --scale smoke \
+  --output /workspace/framegpu-preflight/model-constructor-report.json
+```
+
+This explicitly constructs and forwards every statically supported
+PyTorch-native model profile on CPU (the same underlying model is used by
+DeepSpeed and Accelerate). It does not substitute for native distributed
+Megatron validation or full numerical CUDA runs. On 2026-11-18,
+**189/189** candidate native model configurations passed the short CPU
+forward/finite-loss preflight. Runtime evidence on unist1:
+`/workspace/FrameDiff-CPU-full-preflight/results.json`.
+
+All GPU stages require real `runtime_environment.json`, `step.csv`,
+`result.csv`, `trace_index.json` and `sampled_output.pt` before
+a PASS or resume can be accepted. The frozen manifest has both
+per-task and manifest-wide SHA-256 checks.
