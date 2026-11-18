@@ -55,7 +55,7 @@ def _rotary(q: torch.Tensor, k: torch.Tensor, base: float = 10_000) -> tuple[tor
 
 class _BaichuanAttention(nn.Module):
     """Original Baichuan packed QKV with the 13B ALiBi score bias."""
-    def __init__(self, m: dict, *, pos_type: str = "alibi", qk_norm: bool = False):
+    def __init__(self, m: dict, *, pos_type: str = "alibi", qk_norm: bool = False, qkv_bias: bool = False):
         super().__init__()
         self.hidden_size = int(m["hidden_size"])
         self.num_heads = int(m["num_attention_heads"])
@@ -64,7 +64,7 @@ class _BaichuanAttention(nn.Module):
         if self.num_heads % self.num_groups:
             raise ValueError("Baichuan head count must be divisible by KV groups")
         self.position_type = pos_type
-        self.W_pack = nn.Linear(self.hidden_size, self.hidden_size + 2 * self.num_groups * self.head_dim, bias=m["add_bias_linear"])
+        self.W_pack = nn.Linear(self.hidden_size, self.hidden_size + 2 * self.num_groups * self.head_dim, bias=qkv_bias)
         self.o_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=m["add_bias_linear"])
         self.q_norm = _RMSNorm(self.head_dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
         self.k_norm = _RMSNorm(self.head_dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
@@ -112,12 +112,12 @@ class _SwiGLU(nn.Module):
 
 
 class _BaichuanLayer(nn.Module):
-    def __init__(self, m: dict, *, pos_type: str, qk_norm: bool):
+    def __init__(self, m: dict, *, pos_type: str, qk_norm: bool, qkv_bias: bool):
         super().__init__()
         hidden, eps = m["hidden_size"], m["layernorm_epsilon"]
         self.input_layernorm = _norm(m["normalization"], hidden, eps)
         self.post_attention_layernorm = _norm(m["normalization"], hidden, eps)
-        self.self_attn = _BaichuanAttention(m, pos_type=pos_type, qk_norm=qk_norm)
+        self.self_attn = _BaichuanAttention(m, pos_type=pos_type, qk_norm=qk_norm, qkv_bias=qkv_bias)
         self.mlp = _SwiGLU(m)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -137,15 +137,15 @@ class _NormHead(nn.Module):
 
 
 class _GrokAttention(nn.Module):
-    def __init__(self, m: dict, *, output_multiplier: float, qk_norm: bool = False):
+    def __init__(self, m: dict, *, output_multiplier: float, qk_norm: bool = False, qkv_bias: bool = False):
         super().__init__()
         hidden = m["hidden_size"]
         self.heads = m["num_attention_heads"]
         self.groups = m["num_query_groups"]
         self.dim = hidden // self.heads
-        self.query = nn.Linear(hidden, self.heads * self.dim, bias=m["add_bias_linear"])
-        self.key = nn.Linear(hidden, self.groups * self.dim, bias=m["add_bias_linear"])
-        self.value = nn.Linear(hidden, self.groups * self.dim, bias=m["add_bias_linear"])
+        self.query = nn.Linear(hidden, self.heads * self.dim, bias=qkv_bias)
+        self.key = nn.Linear(hidden, self.groups * self.dim, bias=qkv_bias)
+        self.value = nn.Linear(hidden, self.groups * self.dim, bias=qkv_bias)
         self.linear = nn.Linear(hidden, hidden, bias=m["add_bias_linear"])
         self.output_multiplier = output_multiplier
         self.q_norm = _RMSNorm(self.dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
@@ -221,14 +221,14 @@ class _GrokMoE(nn.Module):
 
 
 class _GrokLayer(nn.Module):
-    def __init__(self, m: dict, moe: dict, output_multiplier: float, qk_norm: bool, *, pre_softmax: bool, aux_coeff: float, balancing_type: str):
+    def __init__(self, m: dict, moe: dict, output_multiplier: float, qk_norm: bool, qkv_bias: bool, *, pre_softmax: bool, aux_coeff: float, balancing_type: str):
         super().__init__()
         hidden, eps = m["hidden_size"], m["layernorm_epsilon"]
         self.input_layernorm = _norm(m["normalization"], hidden, eps)
         self.post_attention_layernorm = _norm(m["normalization"], hidden, eps)
         self.attention_output_norm = _norm(m["normalization"], hidden, eps)
         self.moe_output_norm = _norm(m["normalization"], hidden, eps)
-        self.self_attn = _GrokAttention(m, output_multiplier=output_multiplier, qk_norm=qk_norm)
+        self.self_attn = _GrokAttention(m, output_multiplier=output_multiplier, qk_norm=qk_norm, qkv_bias=qkv_bias)
         self.block_sparse_moe = _GrokMoE(
             m, moe, pre_softmax=pre_softmax, aux_coeff=aux_coeff, balancing_type=balancing_type
         )
@@ -240,20 +240,20 @@ class _GrokLayer(nn.Module):
 
 class _Backbone(nn.Module):
     def __init__(self, m: dict, *, kind: str, moe: dict | None,
-                 pos_type: str, qk_norm: bool, output_multiplier: float,
+                 pos_type: str, qk_norm: bool, qkv_bias: bool, output_multiplier: float,
                  pre_softmax: bool, aux_coeff: float, balancing_type: str):
         super().__init__()
         self.embed_tokens = nn.Embedding(m["vocab_size"], m["hidden_size"])
         if kind == "baichuan2":
             self.layers = nn.ModuleList([
-                _BaichuanLayer(m, pos_type=pos_type, qk_norm=qk_norm) for _ in range(m["num_layers"])
+                _BaichuanLayer(m, pos_type=pos_type, qk_norm=qk_norm, qkv_bias=qkv_bias) for _ in range(m["num_layers"])
             ])
         else:
             if moe is None or moe["num_experts"] < 2 or not 1 <= moe["topk"] <= moe["num_experts"]:
                 raise ValueError("Grok-1 requires valid top-k expert routing")
             self.layers = nn.ModuleList([
                 _GrokLayer(
-                    m, moe, output_multiplier=output_multiplier, qk_norm=qk_norm,
+                    m, moe, output_multiplier=output_multiplier, qk_norm=qk_norm, qkv_bias=qkv_bias,
                     pre_softmax=pre_softmax, aux_coeff=aux_coeff, balancing_type=balancing_type
                 )
                 for _ in range(m["num_layers"])
@@ -286,6 +286,7 @@ class NativeCausalLM(nn.Module):
             m, kind=kind, moe=p["moe"] if kind == "grok1" else None,
             pos_type=str(special.get("position_embedding_type", "alibi" if kind == "baichuan2" else "rope")),
             qk_norm=bool(special.get("qk_layernorm", False)),
+            qkv_bias=bool(special.get("add_qkv_bias", False)),
             output_multiplier=float(special.get("attn_output_multiplier", 1)),
             pre_softmax=bool(special.get("moe_router_pre_softmax", True)),
             aux_coeff=float(special.get("moe_aux_loss_coeff", 0.0)),
