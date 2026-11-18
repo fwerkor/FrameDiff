@@ -110,16 +110,65 @@ input embedding activations by `+epsilon`; the Megatron path injects
 the same epsilon at its embedding output hook. These sites are recorded
 per stage, and full cross-framework alignment must not be inferred.
 
-The initial native bindings cover Qwen2/Qwen3, Llama2/CodeLlama/Yi,
-GLM family, Pangu GPT2-like, Mixtral and DeepSeek-V3 (subject to installed
-transformers implementation). Megatron-Core is qualified only for its
-Qwen2/Llama/Mixtral native GPT path. Baichuan2 and Grok1 lack suitable
-native equivalents and are reported `UNSUPPORTED` rather than mislabeling
-other architectures. This is a CUDA campaign **infrastructure adapter**, not a reproduction of
-every Ascend-specific numerical claim. A static manifest audit of 546 original
-prepared configurations currently marks 156 configurations each for native
-PyTorch, DeepSpeed, and Accelerate, and 82 for Megatron-Core as potentially
-runnable; the remainder are explicitly unsupported. These numbers are **not**
-successful runtime counts. Baseline/perturb Qwen2 smoke execution passed for
-all four framework paths on an RTX 3090; qualifying paper-scale runs still
-requires additional architecture, parallelism, and numerics validation.
+## Current native architecture and runtime coverage
+
+The PyTorch, DeepSpeed and Accelerate paths construct all 12 prepared model families.
+Baichuan2 and Grok-1 now have separate local reduced-configuration implementations
+(ALiBi, NormHead, packed QKV / RoPE, gated MoE respectively). Their official
+checkpoints and all architecture-specific optimizations have not been validated.
+
+Megatron-Core retains a native GPTModel mapping for Qwen2, Llama-family and
+Mixtral; it does not substitute the GPTModel for Baichuan2/Grok1/DeepSeek-V3.
+On two RTX3090s, Megatron TP=2, PP=2, DP=2 and Mixtral EP=2 each passed
+baseline plus perturbed training. CP=2 remains unsupported: the installed
+native attention backend requires CP=1, and the Transformer Engine backend
+is not available as a compatible binary in this environment.
+
+A static audit of 546 original prepared variants flags 194 per framework as
+potentially executable on PyTorch, DeepSpeed and Accelerate, and 92 on
+Megatron. These are static mappings, NOT counts of passed numerical tests.
+Other original variants remain UNSUPPORTED rather than silently ignored.
+
+## Resource-aware GPU campaign scheduler
+
+Use the dedicated Python module experiments.gpu.scheduler, which enforces
+ancestor-before-variant ordering, disjoint physical GPU assignments,
+per-framework Python environments, resume checkpoints, GPU busy checks,
+and historical output/, records/ and res/ directory naming.
+
+The --framework-env argument accepts a JSON mapping from each framework name
+to a Python interpreter and optional PYTHONPATH. Example:
+
+    {
+      "pytorch-native": {"python": "/env/pytorch/bin/python"},
+      "deepspeed": {"python": "/env/deepspeed/bin/python"},
+      "megatron-core": {
+        "python": "/env/megatron/bin/python",
+        "pythonpath": "/path/to/Megatron-LM"
+      },
+      "transformers-accelerate": {"python": "/env/accelerate/bin/python"}
+    }
+
+Example CLI from repository root:
+
+    python -m experiments.gpu.scheduler       --models all --frameworks all --all-variants       --scale smoke --steps 2 --gpus 0,1,2,3 --workers 2       --framework-env /path/to/framework-env.json       --output-root /workspace/framegpu-smoke/output       --records-root /workspace/framegpu-smoke/records --resume
+
+For a paper-scale campaign, select --scale paper with SEPARATE output and
+records roots. The tool writes campaign_plan.json, scheduler_status.json,
+individual scheduler logs, and the fullnet analysis files under
+records/analysis/. Failure or unsupported status is not evidence of success.
+
+## Evidence and limits
+
+- Qwen2 native four-stack training baselines and perturbations passed on RTX3090.
+- Baichuan2, Grok-1 and the other ten configurations have passed reduced-scale
+  PyTorch/CUDA baseline and perturbation training; Baichuan2/Grok1 additionally
+  passed DeepSpeed and Accelerate baseline/perturbation smoke tests.
+- The Qwen2 prepared paper-scale baseline passed on a single RTX3090.
+- Full 546-variant paper-scale evaluation is NOT completed.
+- Distinct framework graphs, initial weights and operator boundaries must be
+  matched before drawing cross-framework numerical-equivalence conclusions.
+- CP=2, specialized native Megatron Baichuan/Grok variants, and combined
+  distributed topologies require separate implementation and qualification.
+- The CUDA operator-level reproduction uses PyTorch's operator registry and
+  must not be counted as four independent operator-level implementations.
