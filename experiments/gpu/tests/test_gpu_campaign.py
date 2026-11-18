@@ -1,0 +1,117 @@
+"""Hardware-free invariants; native accelerator coverage is tested separately."""
+from __future__ import annotations
+import json
+from pathlib import Path
+
+import pytest
+
+from experiments.gpu.profile import FRAMEWORKS, models, profile, variants
+from experiments.gpu.run import execute
+
+
+def test_paper_manifest_exact_count():
+    assert len(models()) == 12
+    assert sum(map(lambda m: len(variants(m)), models())) == 546
+    assert variants("qwen2")[0] == "ancestor"
+
+
+@pytest.mark.parametrize("framework", FRAMEWORKS)
+def test_baseline_is_supported_for_qwen2(framework):
+    p = profile("qwen2", "ancestor", framework, scale="smoke")
+    assert p["unsupported"] == []
+    assert p["model"]["hidden_size"] == 256
+    assert p["model"]["seq_length"] == 32
+    assert p["steps"] == 1
+
+
+def test_precision_and_optimizer_variants_are_effective():
+    src = profile("qwen2", "ancestor", "pytorch-native")
+    bf16 = profile("qwen2", "precision_bf16_on", "pytorch-native")
+    assert bf16["training"]["precision"] == "bf16"
+    assert bf16["unsupported"] == []
+    lr = profile("qwen2", "train_lr_1e_3", "pytorch-native")
+    assert lr["training"]["learning_rate"] == 0.001
+    assert lr["training"]["learning_rate"] != src["training"]["learning_rate"]
+    wd = profile("qwen2", "train_weight_decay_0", "pytorch-native")
+    assert wd["training"]["weight_decay"] == 0.0
+
+
+def test_real_megatron_topology_and_no_fake_tp_for_pytorch():
+    tp = profile("qwen2", "parallel_tp2", "megatron-core", scale="smoke")
+    assert tp["parallel"]["tp"] == 2
+    assert tp["parallel"]["world_size"] == 2
+    assert not tp["unsupported"]
+    no_fake = profile("qwen2", "parallel_tp2", "pytorch-native", scale="smoke")
+    assert no_fake["unsupported"]
+    assert "model parallelism" in no_fake["unsupported"][0]
+
+
+def test_unsupported_architecture_fails_closed():
+    for framework in FRAMEWORKS:
+        assert profile("baichuan2", "ancestor", framework)["unsupported"]
+        assert profile("grok1", "ancestor", framework)["unsupported"]
+    assert profile("qwen2", "runtime_flash_attn_on", "pytorch-native")["unsupported"]
+
+
+def test_native_source_variant_changes_are_read():
+    p = profile("qwen2", "config_layernorm_eps_1e_7", "pytorch-native")
+    assert p["model"]["layernorm_epsilon"] == pytest.approx(1e-7)
+    assert p["mutation"]["changes"] == ["layernorm_epsilon"]
+    assert not p["unsupported"]
+
+
+def test_legacy_output_and_record_layout(tmp_path):
+    out = tmp_path / "output"
+    rec = tmp_path / "records"
+    result = execute(
+        frameworks=list(FRAMEWORKS),
+        selected_models=["qwen2"], requested_variants=["train_weight_decay_0"],
+        all_variants=False, scale="smoke", steps=1, seed=43, epsilon=1e-5,
+        output_root=out, records_root=rec, python_exec="python3",
+        timeout=30, dry_run=True, resume=False,
+    )
+    assert len(result) == 4 * 2 * 2
+    assert all(x["status"] == "PLANNED" for x in result)
+    for fw in FRAMEWORKS:
+        for variant in ("ancestor", "train_weight_decay_0"):
+            for phase in ("baseline", "preturb"):
+                directory = rec / "qwen2" / variant / (fw + "-" + phase)
+                assert (directory / "config.json").is_file()
+                assert (directory / "mutated_config.yaml").is_file()
+                assert (directory / "mutating.json").is_file()
+                assert (directory / "status.json").is_file()
+    summary = json.loads((rec / "analysis/data/summary.json").read_text())
+    assert summary["status_counts"]["PLANNED"] == 16
+    assert (rec / "analysis/summary.md").exists()
+
+
+def test_never_rewrite_ascend_stage_dirs(tmp_path):
+    keep = tmp_path / "output/qwen2/ancestor/pta-baseline/dont-touch.pt"
+    keep.parent.mkdir(parents=True)
+    keep.write_bytes(b"original")
+    execute(
+        frameworks=["pytorch-native"],
+        selected_models=["qwen2"], requested_variants=[],
+        all_variants=False, scale="smoke", steps=1, seed=43, epsilon=1e-5,
+        output_root=tmp_path / "output", records_root=tmp_path / "records",
+        python_exec="python3", timeout=30, dry_run=True, resume=False,
+    )
+    assert keep.read_bytes() == b"original"
+
+
+def test_completed_stage_cannot_be_overwritten_by_another_scale(tmp_path):
+    out, records = tmp_path / "output", tmp_path / "records"
+    args = dict(
+        frameworks=["pytorch-native"], selected_models=["qwen2"], requested_variants=[],
+        all_variants=False, steps=1, seed=43, epsilon=1e-5, output_root=out,
+        records_root=records, python_exec="python3", timeout=15,
+        dry_run=True, resume=False,
+    )
+    execute(scale="smoke", **args)
+    status = records / "qwen2/ancestor/pytorch-native-baseline/status.json"
+    data = json.loads(status.read_text())
+    data["status"] = "PASS"
+    status.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="different scale/seed/steps"):
+        execute(scale="paper", **args)
+    assert json.loads(status.read_text())["status"] == "PASS"
