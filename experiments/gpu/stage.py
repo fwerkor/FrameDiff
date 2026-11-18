@@ -54,8 +54,8 @@ def _prepare_megatron(p, device, precision):
     m, moe = p["model"], p["moe"]
     if t["pp"] > 2:
         raise NotImplementedError("only two-stage Megatron pipeline scheduling is qualified")
-    if t["cp"] > 1:
-        raise NotImplementedError("Context-parallel input layout needs an explicitly qualified path")
+    if t["cp"] > 1 and (t["cp"] != 2 or t["tp"] != 1 or t["pp"] != 1 or t["ep"] != 1):
+        raise NotImplementedError("Torch context parallelism requires CP=2, TP=PP=EP=1")
     if t["ep"] > 1 and not m.get("num_layers"):
         raise ValueError("Expert parallelism requires a valid MoE model")
     dtype = _dtype(torch, precision)
@@ -63,16 +63,22 @@ def _prepare_megatron(p, device, precision):
         num_layers=m["num_layers"], hidden_size=m["hidden_size"],
         ffn_hidden_size=m["ffn_hidden_size"], num_attention_heads=m["num_attention_heads"],
         num_query_groups=m["num_query_groups"], tensor_model_parallel_size=t["tp"],
-        pipeline_model_parallel_size=t["pp"], bf16=precision == "bf16",
+        pipeline_model_parallel_size=t["pp"], context_parallel_size=t["cp"], bf16=precision == "bf16",
         fp16=precision == "fp16", params_dtype=dtype, pipeline_dtype=dtype,
         normalization=m["normalization"], layernorm_epsilon=m["layernorm_epsilon"],
         add_bias_linear=m["add_bias_linear"],
+        add_qkv_bias=p["special"]["add_qkv_bias"],
+        gated_linear_unit=m["gated_linear_unit"],
         num_moe_experts=moe["num_experts"] or None, moe_router_topk=moe["topk"],
         moe_token_dispatcher_type="alltoall" if t["ep"] > 1 else "allgather",
     )
+    layer_spec = get_gpt_layer_local_spec(cfg.num_moe_experts, False)
+    if t["cp"] == 2:
+        from .context_parallel import ContextParallelSDPAAttention
+        layer_spec.submodules.self_attention.submodules.core_attention = ContextParallelSDPAAttention
     model = GPTModel(
         config=cfg,
-        transformer_layer_spec=get_gpt_layer_local_spec(cfg.num_moe_experts, False),
+        transformer_layer_spec=layer_spec,
         vocab_size=m["vocab_size"], max_sequence_length=m["max_position_embeddings"],
         parallel_output=True,
         pre_process=parallel_state.is_pipeline_first_stage(),
@@ -411,11 +417,24 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             sample_rank = rank
         generator.manual_seed(p["seed"] + step * 997 + sample_rank)
         tokens = torch.randint(2, m["vocab_size"], (p["training"]["micro_batch_size"], m["seq_length"]), generator=generator, device=device)
+        if framework == "megatron-core" and p["parallel"]["cp"] > 1:
+            from .context_parallel import local_positions
+            indices = local_positions(
+                m["seq_length"] // p["parallel"]["cp"],
+                parallel_state.get_context_parallel_rank(),
+                p["parallel"]["cp"], device,
+            )
+            # All CP ranks generated the same global token array; scatter
+            # to symmetric Megatron context shards in the original order.
+            tokens = tokens.index_select(1, indices)
         labels = tokens.detach().clone()
         optimizer.zero_grad(set_to_none=True)
         t0 = time.perf_counter()
         if framework == "megatron-core":
-            position_ids = torch.arange(m["seq_length"], device=device).unsqueeze(0).expand(tokens.size(0), -1)
+            if p["parallel"]["cp"] > 1:
+                position_ids = indices.unsqueeze(0).expand(tokens.size(0), -1)
+            else:
+                position_ids = torch.arange(m["seq_length"], device=device).unsqueeze(0).expand(tokens.size(0), -1)
             attention_mask = torch.triu(torch.ones((1, 1, m["seq_length"], m["seq_length"]), device=device, dtype=torch.bool), diagonal=1)
             if p["parallel"]["pp"] == 2:
                 loss = _pipeline_forward_backward(model, tokens, labels, position_ids, attention_mask, p, device=device)
@@ -442,14 +461,27 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             probe = outputs.logits.detach().float().reshape(-1)[:64]
         if not (framework == "megatron-core" and p["parallel"]["pp"] == 2):
             backward(loss)
-        if framework == "megatron-core" and p["parallel"]["dp"] > 1:
+        if framework == "megatron-core" and (p["parallel"]["dp"] > 1 or p["parallel"]["cp"] > 1):
             from megatron.core import parallel_state
-            group = parallel_state.get_data_parallel_group()
-            size = parallel_state.get_data_parallel_world_size()
-            for weight in model.parameters():
-                if weight.grad is not None:
-                    dist.all_reduce(weight.grad, op=dist.ReduceOp.SUM, group=group)
-                    weight.grad.div_(size)
+            for group in (
+                [parallel_state.get_data_parallel_group()] if p["parallel"]["dp"] > 1 else []
+            ) + (
+                [parallel_state.get_context_parallel_group()] if p["parallel"]["cp"] > 1 else []
+            ):
+                size = dist.get_world_size(group)
+                for weight in model.parameters():
+                    if weight.grad is not None:
+                        dist.all_reduce(weight.grad, op=dist.ReduceOp.SUM, group=group)
+                        weight.grad.div_(size)
+        # The CP gradients have already been averaged across both ranks.
+        # Report the global mean loss too, rather than rank zero's local
+        # token-chunk loss, so the numerical metric has the same denominator
+        # as the accumulated update.
+        loss_metric = loss.detach().float().clone()
+        if framework == "megatron-core" and p["parallel"]["cp"] > 1:
+            cp_group = parallel_state.get_context_parallel_group()
+            dist.all_reduce(loss_metric, op=dist.ReduceOp.SUM, group=cp_group)
+            loss_metric.div_(dist.get_world_size(cp_group))
         grad = next((q.grad for q in model.parameters() if q.grad is not None), None)
         grad_max = float(grad.detach().abs().max().item()) if grad is not None else None
         optimizer_step()
@@ -462,7 +494,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                     phase=phase, step=step, profile=p
                 ))
             records.append({
-                "step": step, "loss": float(loss.detach().float().item()),
+                "step": step, "loss": float(loss_metric.item()),
                 "grad_max": grad_max, "elapsed_seconds": round(elapsed, 6),
                 "peak_gpu_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
             })
@@ -482,6 +514,46 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         _write_csv(stage_records / "step.csv", ["step", "loss", "grad_max", "elapsed_seconds", "peak_gpu_memory_bytes"], records)
         _write_csv(stage_records / "result.csv", ["framework", "phase", "final_loss", "total_seconds", "steps", "initialization", "perturb_site"],
                    [{"framework": framework, "phase": phase, "final_loss": records[-1]["loss"], "total_seconds": round(total, 6), "steps": len(records), "initialization": initial_state_alignment, "perturb_site": perturb_site if eps else "none"}])
+        # Persist the *actual* runtime versions and hardware used by each
+        # training stage, not simply the intended framework's package names.
+        import importlib.metadata
+        import platform
+        import sys
+
+        package_names = {
+            "pytorch-native": (),
+            "deepspeed": ("deepspeed",),
+            "megatron-core": ("megatron-core",),
+            "transformers-accelerate": ("transformers", "accelerate"),
+        }[framework]
+        packages = {}
+        for package in package_names:
+            try:
+                packages[package] = importlib.metadata.version(package)
+            except importlib.metadata.PackageNotFoundError:
+                packages[package] = "unknown"
+        props = torch.cuda.get_device_properties(local_rank)
+        environment = {
+            "python": sys.version,
+            "platform": platform.platform(),
+            "pytorch": torch.__version__,
+            "cuda_runtime": torch.version.cuda,
+            "gpu_name": props.name,
+            "gpu_memory_bytes": props.total_memory,
+            "gpu_capability": list(torch.cuda.get_device_capability(local_rank)),
+            "framework_packages": packages,
+            "world_size": world_size,
+            "rank_zero_local_device": local_rank,
+            "code_sha256": p["implementation_sha256"],
+            "source_sha256": p["source_sha256"],
+            "training_phase": phase,
+            "scale": p["scale"],
+            "parallel": p["parallel"],
+            "seed": p["seed"],
+        }
+        (stage_records / "runtime_environment.json").write_text(
+            json.dumps(environment, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
         (stage_records / "trace_index.json").write_text(
             json.dumps({"sampled_output": str(stage_output / "sampled_output.pt"),
                         "type": "logits-probe" if framework != "megatron-core" else "loss-probe",
@@ -506,6 +578,13 @@ def main() -> int:
     parser.add_argument("--shared", type=Path, required=True)
     args = parser.parse_args()
     p = json.loads(args.profile.read_text(encoding="utf-8"))
+    from .profile import implementation_sha256, _source_hashes, EXPERIMENTS_ROOT
+    if p.get("implementation_sha256") != implementation_sha256():
+        raise RuntimeError("GPU experiment implementation changed after plan generation; regenerate the manifest and use fresh output roots")
+    yaml_path = EXPERIMENTS_ROOT / p["source_yaml"]
+    json_path = EXPERIMENTS_ROOT / p["source_json"]
+    if p.get("source_sha256") != _source_hashes(p["model_name"], yaml_path, json_path):
+        raise RuntimeError("original FrameDiff input YAML/JSON changed after plan generation")
     result = train(p, args.phase, args.output, args.records, args.shared)
     if int(os.environ.get("RANK", "0")) == 0:
         print("FRAMEDIFF_STAGE=" + json.dumps(result, sort_keys=True), flush=True)

@@ -138,3 +138,13 @@ def test_new_native_grok_moe_expert_mutation():
     assert a["moe"]["num_experts"] == 4
     assert b["moe"]["num_experts"] == 8
     assert not b["unsupported"]
+
+
+
+def test_megatron_cp2_is_real_two_gpu_only():
+    p = profile("qwen2", "parallel_context_parallel_2", "megatron-core", scale="smoke")
+    assert p["parallel"]["cp"] == 2
+    assert p["parallel"]["world_size"] == 2
+    assert not p["unsupported"]
+    assert profile("qwen2", "parallel_context_parallel_2", "pytorch-native")["unsupported"]
+    assert profile("grok1", "parallel_context_parallel_2", "megatron-core")["unsupported"]
