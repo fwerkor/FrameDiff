@@ -23,6 +23,7 @@ FAMILY = {
     "codellama": "llama", "yi": "llama", "chatglm3": "glm",
     "glm4": "glm", "pangu": "gpt2", "mixtral": "mixtral",
     "deepseekv3": "deepseek_v3",
+    "baichuan2": "baichuan2", "grok1": "grok1",
 }
 # Only the frameworks below have a native, reduced model implementation.
 MEGATRON_FAMILIES = {"qwen2", "llama", "mixtral"}
@@ -34,6 +35,9 @@ CONFIG_KEYS = {
     "normalization", "add_bias_linear", "add_qkv_bias",
     "num_moe_experts", "moe_router_topk", "moe_intermediate_size",
     "first_k_dense_replace", "qk_layernorm",
+    "embedding_multiplier_scale", "output_multiplier_scale",
+    "moe_aux_loss_coeff", "moe_router_pre_softmax",
+    "moe_router_load_balancing_type", "moe_ffn_hidden_size",
 }
 OPTIMIZER_KEYS = {"lr", "weight_decay"}
 PRECISION_KEYS = {"bf16", "fp16", "params_dtype", "accumulate_allreduce_grads_in_fp32"}
@@ -47,10 +51,7 @@ RUNTIME_SUPPORTED = {
     "runtime_flash_attn_on",   # torch SDPA flash kernel preference; checked at runtime
     "runtime_recompute_granularity_full",  # HF gradient checkpointing
 }
-GPU_LIMITATIONS = {
-    "baichuan2": "Native Baichuan2 model not supplied by the pinned CUDA stack",
-    "grok1": "Grok1 architecture is not equivalent to Mixtral MoE",
-}
+GPU_LIMITATIONS = {}
 
 def models() -> list[str]:
     return sorted(p.stem for p in MODEL_ROOT.glob("*.yaml"))
@@ -64,6 +65,10 @@ def variants(model: str) -> list[str]:
 
 def _mapping(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
+
+
+def _optional_int(value: Any) -> int:
+    return 0 if value is None or str(value).lower() in ("none", "null", "") else int(value)
 
 @lru_cache(maxsize=1024)
 def _source_config(path: Path) -> dict:
@@ -141,18 +146,36 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("flash-attention execution path not validated across these four bindings")
         if variant in RUNTIME_SUPPORTED and variant == "runtime_recompute_granularity_full" and framework == "megatron-core":
             unsupported.append("Megatron gradient checkpointing is not wired for this variant")
-        if "num_moe_experts" in changes and family not in ("mixtral", "deepseek_v3"):
+        if "num_moe_experts" in changes and family not in ("mixtral", "deepseek_v3", "grok1"):
             unsupported.append("MoE changes are not mapped for this architecture")
-        if variant in ("parallel_pipeline_parallel_2", "parallel_context_parallel_2", "parallel_expert_parallel_2"):
-            unsupported.append("distributed topology is not qualified in this runner")
-        if variant == "parallel_data_parallel_2" and framework == "megatron-core":
-            unsupported.append("Megatron native run lacks data-parallel gradient synchronization")
+        if variant == "parallel_context_parallel_2":
+            unsupported.append("Megatron context parallelism requires Transformer Engine attention")
+        if variant == "parallel_expert_parallel_2" and not _optional_int(c.get("num_moe_experts") or features.get("num_experts")):
+            unsupported.append("expert parallelism requires a native MoE model")
         if variant == "parallel_tp1" and int(c.get("tensor_model_parallel_size", 1)) == 1:
             unsupported.append("requested TP=1 equals ancestor topology (no effective mutation)")
-        if "qk_layernorm" in changes:
+        if "qk_layernorm" in changes and family not in ("baichuan2", "grok1"):
             unsupported.append("qk_layernorm variant unsupported by these reduced model bindings")
-        if "normalization" in changes and framework != "megatron-core":
+        if "normalization" in changes and framework != "megatron-core" and family not in ("baichuan2", "grok1"):
             unsupported.append("normalization variant has no validated native mapping for this HF architecture")
+        if family == "deepseek_v3" and "num_query_groups" in changes:
+            unsupported.append("HF DeepSeek MLA ties KV heads to Q heads; standalone GQA changes are not native")
+        if family == "baichuan2" and "num_query_groups" in changes and int(c.get("num_query_groups", c.get("num_attention_heads", 1))) > int(c.get("num_attention_heads", 1)):
+            unsupported.append("KV groups exceed heads")
+        if "first_k_dense_replace" in changes:
+            unsupported.append("first_k_dense_replace is not implemented for this model")
+        if "moe_router_pre_softmax" in changes and family != "grok1":
+            unsupported.append("router-softmax change needs native Grok architecture")
+        if "moe_router_load_balancing_type" in changes and family != "grok1":
+            unsupported.append("router load balancing change is not mapped")
+        if "moe_aux_loss_coeff" in changes and family != "grok1":
+            unsupported.append("router aux coefficient change is not mapped")
+        if "moe_ffn_hidden_size" in changes and family != "grok1":
+            unsupported.append("MoE intermediate size change is not mapped")
+        if "embedding_multiplier_scale" in changes and family != "grok1":
+            unsupported.append("embedding multiplier change is not mapped")
+        if "output_multiplier_scale" in changes and family != "grok1":
+            unsupported.append("output multiplier change is not mapped")
     hidden = int(c.get("hidden_size", 512))
     heads = int(c.get("num_attention_heads", 8))
     groups = int(c.get("num_query_groups") or heads)
@@ -161,15 +184,22 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     seq = int(x.get("seq_length", 128))
     vocab = int(base_config.get("vocab_size") or x.get("padded_vocab_size") or x.get("vocab_size") or 32000)
     if scale == "smoke":
-        # Smoke verifies CUDA plumbing, not the original 12-model numerical result.
-        hidden = min(hidden, 256)
-        hidden = max(heads, (hidden // heads) * heads)
-        ffn = min(ffn, 512)
+        # Reduced native models preserve the *relative* effect of every scalar
+        # variant. Independently clamping 896->256 and 672->256 would silently
+        # erase config_hidden_size_scaled_0_75 and invalidate the experiment.
+        base_c, _, _, _ = _effective_config(model, ancestor_yaml)
+        base_hidden = max(1, int(base_c.get("hidden_size", hidden)))
+        base_ffn = max(1, int(base_c.get("ffn_hidden_size", ffn)))
+        ref_hidden = min(base_hidden, 256)
+        hidden = max(heads, round(ref_hidden * (hidden / base_hidden) / heads) * heads)
+        ffn = max(16, round(min(base_ffn, 512) * ffn / base_ffn))
         layers = min(layers, 2)
         seq = min(seq, 32)
         vocab = min(vocab, 2048)
-        if int(c.get("num_moe_experts") or 0):
-            c["num_moe_experts"] = min(int(c["num_moe_experts"]), 4)
+        original_experts = _optional_int(base_c.get("num_moe_experts") or features.get("num_experts"))
+        current_experts = _optional_int(c.get("num_moe_experts") or features.get("num_experts"))
+        if original_experts:
+            c["num_moe_experts"] = max(2, round(min(original_experts, 4) * current_experts / original_experts))
     if groups > heads or heads % groups or hidden % heads:
         unsupported.append("invalid head / group / hidden divisibility")
     precision = "fp32"
@@ -184,6 +214,11 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     cp = int(topo.get("TARGET_CONTEXT_PARALLEL_SIZE", 1))
     dp = 2 if variant == "parallel_data_parallel_2" else 1
     world_size = tp * pp * cp * ep * dp
+    # A dense GPT has no MoE router. Keep the native Megatron default
+    # top-k=2 even when num_experts=0; top-k=1 triggers unrelated validation.
+    experts = _optional_int(c.get("num_moe_experts") or features.get("num_experts"))
+    requested_topk = int(c.get("moe_router_topk") or 2)
+    topk = min(requested_topk, experts) if experts else requested_topk
     return {
         "schema_version": 1, "model_name": model, "variant_name": variant, "framework": framework,
         "family": family, "scale": scale, "seed": int(seed), "perturb_eps": float(perturb_eps),
@@ -199,15 +234,32 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             "attention_dropout": float(c.get("attention_dropout", 0)),
             "add_bias_linear": bool(c.get("add_bias_linear", False)),
         },
-        "moe": {"num_experts": int(c.get("num_moe_experts") or 0), "topk": int(c.get("moe_router_topk") or 2),
+        "moe": {"num_experts": experts, "topk": topk,
                 "moe_intermediate_size": int(c.get("moe_ffn_hidden_size") or ffn), "n_shared_experts": int(c.get("n_shared_experts") or 0),
-                "first_k_dense_replace": int(c.get("first_k_dense_replace") or 0)},
+                "first_k_dense_replace": int(c.get("first_k_dense_replace") or 0),
+                "n_group": int(c.get("moe_router_num_groups") or 1),
+                "topk_group": min(int(c.get("moe_router_topk_group") or c.get("moe_router_num_groups") or 1), int(c.get("moe_router_num_groups") or 1))},
         "mla": {"enabled": bool(features.get("multi_latent_attention", family == "deepseek_v3")),
                 "kv_lora_rank": int(c.get("kv_lora_rank") or 128), "q_lora_rank": int(c.get("q_lora_rank") or 128),
                 "qk_rope_head_dim": int(c.get("qk_rope_head_dim") or 64), "qk_nope_head_dim": int(c.get("qk_nope_head_dim") or 64),
                 "v_head_dim": int(c.get("v_head_dim") or 64)},
+        "special": {
+            "position_embedding_type": str(x.get("position_embedding_type", "alibi" if family == "baichuan2" else "rope")),
+            "embedding_multiplier_scale": float(c.get("embedding_multiplier_scale") or x.get("embedding_multiplier_scale") or 1),
+            "output_multiplier_scale": float(c.get("output_multiplier_scale") or x.get("output_multiplier_scale") or 1),
+            "attn_output_multiplier": float(c.get("attn_output_multiplier") or x.get("attn_output_multiplier") or 1),
+            "qk_layernorm": bool(c.get("qk_layernorm", features.get("qk_layernorm", False))),
+            "add_qkv_bias": bool(c.get("add_qkv_bias", c.get("add_bias_linear", False))),
+            "moe_router_pre_softmax": bool(c.get("moe_router_pre_softmax", True)),
+            "moe_router_load_balancing_type": str(c.get("moe_router_load_balancing_type") or "aux_loss"),
+            "moe_aux_loss_coeff": float(c.get("moe_aux_loss_coeff") or 0),
+        },
         "training": {"micro_batch_size": int(x.get("micro_batch_size", 1)), "learning_rate": float(x.get("lr", 1e-4)),
-                     "weight_decay": float(x.get("weight_decay", 0.1)), "precision": precision},
+                     "weight_decay": float(x.get("weight_decay", 0.1)),
+                     "adam_beta1": float(x.get("adam_beta1", 0.9)),
+                     "adam_beta2": float(x.get("adam_beta2", 0.999)),
+                     "adam_eps": float(x.get("adam_eps", 1e-8)),
+                     "precision": precision},
         "parallel": {"tp": tp, "pp": pp, "ep": ep, "cp": cp, "dp": dp, "world_size": world_size},
         "unsupported": unsupported,
     }

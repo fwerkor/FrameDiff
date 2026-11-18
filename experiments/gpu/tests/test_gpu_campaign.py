@@ -46,10 +46,15 @@ def test_real_megatron_topology_and_no_fake_tp_for_pytorch():
     assert "model parallelism" in no_fake["unsupported"][0]
 
 
-def test_unsupported_architecture_fails_closed():
-    for framework in FRAMEWORKS:
-        assert profile("baichuan2", "ancestor", framework)["unsupported"]
-        assert profile("grok1", "ancestor", framework)["unsupported"]
+def test_new_architectures_are_native_not_aliases():
+    for model in ("baichuan2", "grok1"):
+        for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
+            p = profile(model, "ancestor", framework)
+            assert not p["unsupported"]
+            assert p["family"] == model
+        # Megatron GPTModel does not implement these two specialized native
+        # architectures. It must not be silently substituted for them.
+        assert profile(model, "ancestor", "megatron-core")["unsupported"]
     assert profile("qwen2", "runtime_flash_attn_on", "pytorch-native")["unsupported"]
 
 
@@ -115,3 +120,21 @@ def test_completed_stage_cannot_be_overwritten_by_another_scale(tmp_path):
     with pytest.raises(ValueError, match="different scale/seed/steps"):
         execute(scale="paper", **args)
     assert json.loads(status.read_text())["status"] == "PASS"
+
+
+
+def test_reduced_smoke_preserves_scalar_mutation_effects():
+    for model in ("qwen2", "baichuan2", "grok1"):
+        initial = profile(model, "ancestor", "pytorch-native", scale="smoke")
+        hidden = profile(model, "config_hidden_size_scaled_0_75", "pytorch-native", scale="smoke")
+        ffn = profile(model, "config_ffn_hidden_size_scaled_0_75", "pytorch-native", scale="smoke")
+        assert hidden["model"]["hidden_size"] != initial["model"]["hidden_size"]
+        assert ffn["model"]["ffn_hidden_size"] != initial["model"]["ffn_hidden_size"]
+
+
+def test_new_native_grok_moe_expert_mutation():
+    a = profile("grok1", "ancestor", "pytorch-native", scale="smoke")
+    b = profile("grok1", "config_num_moe_experts_8", "pytorch-native", scale="smoke")
+    assert a["moe"]["num_experts"] == 4
+    assert b["moe"]["num_experts"] == 8
+    assert not b["unsupported"]
