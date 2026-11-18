@@ -6,6 +6,7 @@ Ascend-only mutations are recorded as UNSUPPORTED, never silently ignored.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from functools import lru_cache
 from pathlib import Path
@@ -38,6 +39,9 @@ CONFIG_KEYS = {
     "embedding_multiplier_scale", "output_multiplier_scale",
     "moe_aux_loss_coeff", "moe_router_pre_softmax",
     "moe_router_load_balancing_type", "moe_ffn_hidden_size",
+    "n_shared_experts", "kv_lora_rank", "q_lora_rank",
+    "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim",
+    "gated_linear_unit",
 }
 OPTIMIZER_KEYS = {"lr", "weight_decay"}
 PRECISION_KEYS = {"bf16", "fp16", "params_dtype", "accumulate_allreduce_grads_in_fp32"}
@@ -52,6 +56,32 @@ RUNTIME_SUPPORTED = {
     "runtime_recompute_granularity_full",  # HF gradient checkpointing
 }
 GPU_LIMITATIONS = {}
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def implementation_sha256() -> str:
+    """Reproducible fingerprint of the effective model/runner/scheduler code."""
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for name in ("profile.py", "model_factory.py", "architectures.py",
+                 "stage.py", "context_parallel.py", "run.py",
+                 "scheduler.py", "manifest.py"):
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update((root / name).read_bytes())
+    return digest.hexdigest()
+
+
+def _source_hashes(model: str, yaml_path: Path, json_path: Path) -> dict:
+    return {
+        "original_model_yaml": _sha256(MODEL_ROOT / (model + ".yaml")),
+        "mutated_config_yaml": _sha256(yaml_path),
+        "mutating_json": _sha256(json_path),
+    }
+
 
 def models() -> list[str]:
     return sorted(p.stem for p in MODEL_ROOT.glob("*.yaml"))
@@ -149,7 +179,10 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         if "num_moe_experts" in changes and family not in ("mixtral", "deepseek_v3", "grok1"):
             unsupported.append("MoE changes are not mapped for this architecture")
         if variant == "parallel_context_parallel_2":
-            unsupported.append("Megatron context parallelism requires Transformer Engine attention")
+            if framework != "megatron-core":
+                unsupported.append("context parallelism requires Megatron-Core")
+            elif family not in MEGATRON_FAMILIES:
+                unsupported.append("native Megatron GPT path not qualified for this family")
         if variant == "parallel_expert_parallel_2" and not _optional_int(c.get("num_moe_experts") or features.get("num_experts")):
             unsupported.append("expert parallelism requires a native MoE model")
         if variant == "parallel_tp1" and int(c.get("tensor_model_parallel_size", 1)) == 1:
@@ -162,15 +195,21 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("HF DeepSeek MLA ties KV heads to Q heads; standalone GQA changes are not native")
         if family == "baichuan2" and "num_query_groups" in changes and int(c.get("num_query_groups", c.get("num_attention_heads", 1))) > int(c.get("num_attention_heads", 1)):
             unsupported.append("KV groups exceed heads")
-        if "first_k_dense_replace" in changes:
+        if "first_k_dense_replace" in changes and family != "deepseek_v3":
             unsupported.append("first_k_dense_replace is not implemented for this model")
+        if "n_shared_experts" in changes and family != "deepseek_v3":
+            unsupported.append("shared expert routing requires the native DeepSeek model")
+        if changes & {"kv_lora_rank", "q_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"} and family != "deepseek_v3":
+            unsupported.append("MLA structural changes require the native DeepSeek model")
+        if "gated_linear_unit" in changes and framework != "megatron-core":
+            unsupported.append("gated_linear_unit switch requires native Megatron GPT")
         if "moe_router_pre_softmax" in changes and family != "grok1":
             unsupported.append("router-softmax change needs native Grok architecture")
         if "moe_router_load_balancing_type" in changes and family != "grok1":
             unsupported.append("router load balancing change is not mapped")
         if "moe_aux_loss_coeff" in changes and family != "grok1":
             unsupported.append("router aux coefficient change is not mapped")
-        if "moe_ffn_hidden_size" in changes and family != "grok1":
+        if "moe_ffn_hidden_size" in changes and family not in ("grok1", "mixtral", "deepseek_v3"):
             unsupported.append("MoE intermediate size change is not mapped")
         if "embedding_multiplier_scale" in changes and family != "grok1":
             unsupported.append("embedding multiplier change is not mapped")
@@ -219,8 +258,10 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     experts = _optional_int(c.get("num_moe_experts") or features.get("num_experts"))
     requested_topk = int(c.get("moe_router_topk") or 2)
     topk = min(requested_topk, experts) if experts else requested_topk
-    return {
-        "schema_version": 1, "model_name": model, "variant_name": variant, "framework": framework,
+    result = {
+        "schema_version": 2, "model_name": model, "variant_name": variant, "framework": framework,
+        "implementation_sha256": implementation_sha256(),
+        "source_sha256": _source_hashes(model, yaml_path, json_path),
         "family": family, "scale": scale, "seed": int(seed), "perturb_eps": float(perturb_eps),
         "steps": int(steps), "source_yaml": str(yaml_path.relative_to(EXPERIMENTS_ROOT)),
         "source_json": str(json_path.relative_to(EXPERIMENTS_ROOT)),
@@ -230,6 +271,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             "num_attention_heads": heads, "num_query_groups": groups, "seq_length": seq,
             "vocab_size": vocab, "max_position_embeddings": max(seq, int(x.get("max_position_embeddings", seq)) if scale == "paper" else seq),
             "normalization": str(c.get("normalization", "RMSNorm")),
+            "gated_linear_unit": bool(c.get("gated_linear_unit", True)),
             "layernorm_epsilon": float(c.get("layernorm_epsilon", 1e-6)),
             "attention_dropout": float(c.get("attention_dropout", 0)),
             "add_bias_linear": bool(c.get("add_bias_linear", False)),
@@ -239,7 +281,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 "first_k_dense_replace": int(c.get("first_k_dense_replace") or 0),
                 "n_group": int(c.get("moe_router_num_groups") or 1),
                 "topk_group": min(int(c.get("moe_router_topk_group") or c.get("moe_router_num_groups") or 1), int(c.get("moe_router_num_groups") or 1))},
-        "mla": {"enabled": bool(features.get("multi_latent_attention", family == "deepseek_v3")),
+        "mla": {"enabled": family == "deepseek_v3" or bool(features.get("multi_latent_attention", False)),
                 "kv_lora_rank": int(c.get("kv_lora_rank") or 128), "q_lora_rank": int(c.get("q_lora_rank") or 128),
                 "qk_rope_head_dim": int(c.get("qk_rope_head_dim") or 64), "qk_nope_head_dim": int(c.get("qk_nope_head_dim") or 64),
                 "v_head_dim": int(c.get("v_head_dim") or 64)},
@@ -263,3 +305,26 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         "parallel": {"tp": tp, "pp": pp, "ep": ep, "cp": cp, "dp": dp, "world_size": world_size},
         "unsupported": unsupported,
     }
+    if variant != "ancestor" and not result["unsupported"]:
+        ancestor = profile(
+            model, "ancestor", framework, scale=scale, steps=steps,
+            seed=seed, perturb_eps=perturb_eps,
+        )
+        # Check only fields actually consumed by a native model, optimizer
+        # or distributed runtime. A config filename/metadata change alone is
+        # not evidence that a framework received a different setting.
+        effective_fields = ("model", "moe", "mla", "special", "training", "parallel")
+        effective = [
+            field for field in effective_fields
+            if result[field] != ancestor[field]
+        ]
+        if variant == "runtime_recompute_granularity_full" and framework != "megatron-core":
+            effective.append("activation_checkpointing")
+        result["mutation"]["effective_fields"] = effective
+        if not effective:
+            result["unsupported"].append(
+                "NO_OP: the CUDA native profile is identical to ancestor"
+            )
+    elif variant == "ancestor":
+        result["mutation"]["effective_fields"] = []
+    return result

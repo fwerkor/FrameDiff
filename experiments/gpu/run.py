@@ -13,6 +13,7 @@ import csv
 import hashlib
 import json
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -168,6 +169,14 @@ def _write_csv(path: Path, values: list[dict], columns: list[str]) -> None:
 def _prepare_stage(p: dict, stage_name: str, records_root: Path):
     r = records_root / p["model_name"] / p["variant_name"] / stage_name
     r.mkdir(parents=True, exist_ok=True)
+    previous = r / "config.json"
+    status = r / "status.json"
+    if previous.exists() and status.exists():
+        existing = json.loads(status.read_text(encoding="utf-8"))
+        if existing.get("status") == "PASS":
+            original = json.loads(previous.read_text(encoding="utf-8"))
+            if original != p:
+                raise ValueError("cannot overwrite a PASS from a different code/configuration: " + str(status))
     _write_json(r / "config.json", p)
     source_yaml = EXPERIMENTS_ROOT / p["source_yaml"]
     source_json = EXPERIMENTS_ROOT / p["source_json"]
@@ -190,7 +199,10 @@ def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, sh
             return old
     if resume and status_path.exists():
         old = json.loads(status_path.read_text(encoding="utf-8"))
-        if old.get("status") == "PASS" and (stage_records / "result.csv").exists() and (stage_output / "sampled_output.pt").exists():
+        if old.get("status") == "PASS" and all((stage_records / n).exists() for n in
+            ("result.csv", "step.csv", "runtime_environment.json", "trace_index.json")) and (
+            stage_output / "sampled_output.pt"
+        ).exists():
             return old
     if p["unsupported"]:
         result = {**base, "status": "UNSUPPORTED", "reason": "; ".join(p["unsupported"])}
@@ -215,15 +227,49 @@ def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, sh
     result = {**base, "status": "FAILED", "command": command}
     try:
         with (stage_records / "runtime.log").open("w", encoding="utf-8") as log:
-            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=timeout,
-                                       cwd=EXPERIMENTS_ROOT.parent, env=env, check=False)
-        result["returncode"] = completed.returncode
-        if completed.returncode == 0 and (stage_records / "result.csv").exists() and (stage_output / "sampled_output.pt").exists():
+            process = subprocess.Popen(
+                command, stdout=log, stderr=subprocess.STDOUT,
+                cwd=EXPERIMENTS_ROOT.parent, env=env, start_new_session=True,
+            )
+
+            def _stop_stage(sig, _frame):
+                # The torchrun parent and all local GPU ranks belong to the
+                # same process group. Signal all of them, not just torchrun.
+                if os.name == "posix":
+                    os.killpg(process.pid, sig)
+                else:
+                    process.terminate()
+                raise InterruptedError("stage aborted by parent signal")
+
+            old_term = signal.signal(signal.SIGTERM, _stop_stage)
+            old_int = signal.signal(signal.SIGINT, _stop_stage)
+            try:
+                try:
+                    returncode = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _stop_stage(signal.SIGTERM, None)
+            finally:
+                signal.signal(signal.SIGTERM, old_term)
+                signal.signal(signal.SIGINT, old_int)
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                        process.wait(timeout=5)
+        result["returncode"] = returncode
+        if returncode == 0 and all((stage_records / n).exists() for n in
+            ("result.csv", "step.csv", "runtime_environment.json", "trace_index.json")) and (
+            stage_output / "sampled_output.pt"
+        ).exists():
             result["status"] = "PASS"
         else:
             result["reason"] = "stage returned nonzero or outputs are missing; see runtime.log"
-    except subprocess.TimeoutExpired:
-        result["reason"] = "stage timed out after %d seconds" % timeout
+    except (subprocess.TimeoutExpired, InterruptedError):
+        result["reason"] = "stage stopped or timed out after %d seconds" % timeout
     except (OSError, ValueError) as exc:
         result["reason"] = type(exc).__name__ + ": " + str(exc)
     result["wall_seconds"] = round(time.perf_counter() - start, 6)

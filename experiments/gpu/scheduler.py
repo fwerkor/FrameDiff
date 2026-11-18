@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -55,23 +56,36 @@ def build_tasks(*, selected_models: list[str], frameworks: list[str],
     return tasks
 
 
-def _stage_result(task: Task, root: Path, phase: str) -> str:
+def _stage_result(task: Task, root: Path, phase: str, output_root: Path | None = None) -> str:
     path = root / task.model / task.variant / (task.framework + "-" + phase) / "status.json"
     if not path.exists():
         return "MISSING"
     try:
-        return str(json.loads(path.read_text(encoding="utf-8"))["status"])
+        status = str(json.loads(path.read_text(encoding="utf-8"))["status"])
+        if status == "PASS":
+            folder = path.parent
+            if any(not (folder / file).is_file() for file in
+                ("result.csv", "step.csv", "runtime_environment.json", "trace_index.json")
+            ):
+                return "MISSING_OUTPUT"
+            if output_root is not None:
+                probe = output_root / task.model / task.variant / (
+                    task.framework + "-" + phase
+                ) / "sampled_output.pt"
+                if not probe.is_file():
+                    return "MISSING_OUTPUT"
+        return status
     except (ValueError, KeyError):
         return "CORRUPT"
 
 
-def _task_result(task: Task, root: Path) -> str:
-    values = [_stage_result(task, root, phase) for phase in run.PHASES]
+def _task_result(task: Task, root: Path, output_root: Path | None = None) -> str:
+    values = [_stage_result(task, root, phase, output_root) for phase in run.PHASES]
     if values == ["PASS", "PASS"]:
         return "PASS"
     if values == ["UNSUPPORTED", "UNSUPPORTED"]:
         return "UNSUPPORTED"
-    if any(x in ("FAILED", "MISSING", "CORRUPT", "BLOCKED") for x in values):
+    if any(x in ("FAILED", "MISSING", "MISSING_OUTPUT", "CORRUPT", "BLOCKED") for x in values):
         return "FAILED"
     return "INCOMPLETE"
 
@@ -112,7 +126,7 @@ def run_campaign(tasks: list[Task], *, gpu_ids: list[int], workers: int, root: P
                  records: Path, scale: str, steps: int, seed: int, epsilon: float,
                  trace_components: bool, timeout: int, framework_env: dict,
                  dry_run: bool, resume: bool, allow_busy: bool) -> dict:
-    if workers < 1 or len(gpu_ids) != len(set(gpu_ids)):
+    if workers < 1 or not gpu_ids or len(gpu_ids) != len(set(gpu_ids)):
         raise ValueError("workers must be positive; GPU indices must be unique")
     if any(gpu < 0 for gpu in gpu_ids):
         raise ValueError("GPU indices must be nonnegative")
@@ -136,10 +150,17 @@ def run_campaign(tasks: list[Task], *, gpu_ids: list[int], workers: int, root: P
     })
     if dry_run:
         return report
-    if not allow_busy and gpu_ids:
-        occupied = {i: n for i, n in _gpu_memory_used().items() if i in gpu_ids and n > 2048}
+    detected = _gpu_memory_used()
+    absent = set(gpu_ids) - set(detected)
+    if absent:
+        raise RuntimeError("requested GPU indices do not exist on this node: %s" % sorted(absent))
+    if not allow_busy:
+        occupied = {i: detected[i] for i in gpu_ids if detected[i] > 256}
         if occupied:
-            raise RuntimeError("GPU memory already allocated; refusing to share active resources: %s. Use --allow-busy to override." % occupied)
+            raise RuntimeError(
+                "GPU memory already allocated; refusing to share active resources: %s. "
+                "Use --allow-busy only after explicitly negotiating with other users." % occupied
+            )
     available = set(gpu_ids)
     pending = list(tasks)
     running: dict[str, tuple[subprocess.Popen, list[int], object]] = {}
@@ -171,7 +192,7 @@ def run_campaign(tasks: list[Task], *, gpu_ids: list[int], workers: int, root: P
                     pending.remove(task)
                     progress = True
                     continue
-                if resume and _task_result(task, records) == "PASS":
+                if resume and _task_result(task, records, root) == "PASS":
                     existing = records / task.model / task.variant / (task.framework + "-baseline") / "config.json"
                     if json.loads(existing.read_text(encoding="utf-8")) != p:
                         raise ValueError("resumed config differs from original: " + task.key)
@@ -214,8 +235,11 @@ def run_campaign(tasks: list[Task], *, gpu_ids: list[int], workers: int, root: P
                 log.parent.mkdir(parents=True, exist_ok=True)
                 handle = log.open("w", encoding="utf-8")
                 try:
-                    proc = subprocess.Popen(arguments, cwd=run.EXPERIMENTS_ROOT.parent,
-                                            env=env, stdout=handle, stderr=subprocess.STDOUT)
+                    proc = subprocess.Popen(
+                        arguments, cwd=run.EXPERIMENTS_ROOT.parent,
+                        env=env, stdout=handle, stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
                 except Exception:
                     handle.close()
                     raise
@@ -230,7 +254,7 @@ def run_campaign(tasks: list[Task], *, gpu_ids: list[int], workers: int, root: P
                 handle.close()
                 available.update(allocation)
                 task = order[key]
-                result = _task_result(task, records)
+                result = _task_result(task, records, root)
                 finished[key] = result
                 del running[key]
                 progress = True
@@ -242,11 +266,19 @@ def run_campaign(tasks: list[Task], *, gpu_ids: list[int], workers: int, root: P
                 run._write_json(report_file, report)
     except BaseException:
         for proc, allocation, handle in running.values():
-            proc.terminate()
+            if proc.poll() is None:
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+                proc.wait(timeout=5)
             handle.close()
         raise
     report["task_results"] = dict(finished)
@@ -272,12 +304,29 @@ def main() -> int:
     parser.add_argument("--output-root", type=Path, default=run.OUTPUT_DEFAULT)
     parser.add_argument("--records-root", type=Path, default=run.RECORDS_DEFAULT)
     parser.add_argument("--framework-env", type=Path, help="per-framework interpreter + PYTHONPATH JSON config")
+    parser.add_argument("--frozen-manifest", type=Path, help="immutable full-matrix manifest generated by experiments.gpu.manifest")
     parser.add_argument("--allow-busy", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     if args.steps < 1 or args.epsilon <= 0 or args.timeout <= 0:
         parser.error("steps, epsilon, timeout must be positive")
+    if args.frozen_manifest:
+        from .manifest import verify_manifest
+        frozen = json.loads(args.frozen_manifest.read_text(encoding="utf-8"))
+        verify_manifest(frozen)
+        # A frozen campaign, not the optional CLI selectors, determines the
+        # exact experimental parameters. Report these immutable values.
+        args.models = ",".join(frozen["selected_models"])
+        args.frameworks = ",".join(frozen["selected_frameworks"])
+        args.variants = ",".join(frozen["selected_variants"])
+        args.all_variants = bool(frozen["all_variants"])
+        args.gpus = ",".join(map(str, frozen["gpu_ids"]))
+        args.scale = frozen["scale"]
+        args.steps = frozen["steps"]
+        args.seed = frozen["seed"]
+        args.epsilon = frozen["epsilon"]
+        args.workers = frozen["workers"]
     selected_models = run._select(args.models, models())
     frameworks = run._select(args.frameworks, list(FRAMEWORKS))
     variant_names = [x for x in args.variants.split(",") if x]
@@ -288,6 +337,16 @@ def main() -> int:
     tasks = build_tasks(selected_models=selected_models, frameworks=frameworks,
                         all_variants=args.all_variants, requested_variants=variant_names,
                         scale=args.scale, steps=args.steps, seed=args.seed, epsilon=args.epsilon)
+    if args.frozen_manifest:
+        selected = [(t.model, t.framework, t.variant) for t in tasks]
+        expected = [(j["model"], j["framework"], j["variant"]) for j in frozen["jobs"]]
+        if selected != expected:
+            raise ValueError("scheduler selected a different task matrix from the frozen manifest")
+    if not args.dry_run and (
+        args.output_root.resolve() == run.OUTPUT_DEFAULT.resolve()
+        or args.records_root.resolve() == run.RECORDS_DEFAULT.resolve()
+    ):
+        parser.error("explicit isolated --output-root and --records-root are required for a real campaign")
     summary = run_campaign(
         tasks, gpu_ids=gpus, workers=args.workers, root=args.output_root,
         records=args.records_root, scale=args.scale, steps=args.steps, seed=args.seed,
