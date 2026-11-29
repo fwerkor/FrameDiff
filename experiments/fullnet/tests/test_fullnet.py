@@ -348,6 +348,10 @@ class FullNetConfigTests(unittest.TestCase):
     def test_graph_load_normalizes_dtype_strings(self) -> None:
         if importlib.util.find_spec("torch") is None:
             self.skipTest("torch is not installed in this test environment")
+        # This is an Ascend-only runtime module. A CUDA workstation
+        # should not fail the repository test suite for lacking torch_npu.
+        if importlib.util.find_spec("torch_npu") is None:
+            self.skipTest("torch_npu is required to import the Ascend runtime graph")
         import torch
         from utils.runtime.core import graph
 
