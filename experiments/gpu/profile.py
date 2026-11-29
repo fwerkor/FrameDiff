@@ -69,7 +69,8 @@ def implementation_sha256() -> str:
     digest = hashlib.sha256()
     for name in ("profile.py", "model_factory.py", "architectures.py",
                  "stage.py", "context_parallel.py", "run.py",
-                 "scheduler.py", "manifest.py"):
+                 "scheduler.py", "manifest.py", "campaign.py",
+                 "reconcile_variants.py", "validate_models.py"):
         digest.update(name.encode("utf-8") + b"\0")
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
