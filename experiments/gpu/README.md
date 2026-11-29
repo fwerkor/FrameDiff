@@ -43,7 +43,7 @@ Important limitations: The orchestration covers the GPU full-network
 four-stack campaign, including available component-output hooks via
 --trace-components. It does not run separate operator-level or historical
 Ascend PTA/MSA experiment families. At 2026-11-29 the original four-stack
-matrix has 652 statically mapped and 1,532 unsupported jobs; those unsupported
+matrix has 872 statically mapped and 1,312 unsupported jobs; those unsupported
 jobs are recorded, not executed. Two training steps are the scientific
 minimum to observe optimizer hyperparameter effects, not a converged
 loss trajectory. Set a longer --steps value for rigorous curves, from
@@ -174,10 +174,42 @@ against whole-sequence SDPA. CP=2 is qualified at two-card smoke scale only,
 with TP=PP=EP=1; 4/8-card mixed topology and paper-scale results require
 their own acceptance tests.
 
+### Expanded native CUDA implementation, 2026-11-29
+
+The full-network GPU code now includes true input-/post-layer and final
+RMSNorm-to-LayerNorm transitions, per-Q/K-head normalization, native ungated
+MLPs across the Baichuan, Yi, GLM, Pangu, and DeepSeek FFN variants,
+selective activation-only recomputation, and a native ATen rms_norm route
+distinct from decomposed Hugging Face RMS norm. These are actual forward
+and backward graph operations; model construction was tested on CPU, including
+loss/gradient comparisons. Fused ATen RMSNorm does not claim identity to
+NVIDIA Transformer Engine fused kernels.
+
+Megatron-Core also now uses source-correct RoPE theta and position-embedding
+type, source-correct SwiGLU versus GELU, RMSNorm versus LayerNorm, and native
+Q/K norm. Qwen3 (rotary) and Pangu (learned absolute) each passed two-step
+baseline/perturb training on unist1's RTX3090 in one-GPU and TP=2 modes,
+including the native uniform full-layer checkpoint variant. DeepSeek's
+original prepared source has multi_latent_attention=false; the native
+Megatron path faithfully uses the prepared non-MLA GPT+MoE layer spec and
+passed two-step RTX3090 baseline/perturb training with pre-softmax router,
+auxiliary coefficient and periodic MoE-layer mutations.
+
+**Research caution**: the existing Hugging Face DeepSeek-V3 binding enables
+MLA while the prepared Megatron DeepSeek source does not. Pangu's GPT2 HF
+binding also does not reproduce the native GQA head grouping. Successful
+execution on those reduced bindings is NOT evidence of a mathematically
+matched four-framework graph. These issues still need faithful graph
+equivalence and comparison-level validation before publication. Similarly,
+many original Ascend/Megatron-only optimizations have no operative effect
+with FP32, TP=1 or an HF model and must remain explicit UNSUPPORTED/no-op,
+not be transformed into fake PASS outcomes.
+
 The complete offline manifest audits 546 original prepared input directories
 (534 mutation directories + 12 ancestors) across four GPU stacks:
 **2,184 logical training jobs** and **4,368 baseline/perturb stages**.
-As of 2026-11-29, 652 have a native implementation mapping and 1,532
+As of 2026-11-29, 872 have a native implementation mapping (230 each for
+PyTorch, DeepSpeed and Accelerate, 182 for Megatron) and 1,312
 are reported UNSUPPORTED. These are static mappings and NOT counts of
 completed numerical tests. The previously cited 518 valid variants have
 no verifiable selection list in the current repository; all 534 original

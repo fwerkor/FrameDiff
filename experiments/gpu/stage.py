@@ -26,9 +26,24 @@ def _distributed_env():
     return int(os.environ.get("RANK", "0")), int(os.environ.get("LOCAL_RANK", "0")), int(os.environ.get("WORLD_SIZE", "1"))
 
 
+def _checkpoint_silu_activation(hidden):
+    """Megatron-native selective rematerialization of the SwiGLU activation."""
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
+    return checkpoint(F.silu, hidden, use_reentrant=False)
+
+
+def _checkpoint_gelu_activation(hidden):
+    """Pangu's ungated GELU activation-only rematerialization."""
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint
+    return checkpoint(F.gelu, hidden, use_reentrant=False)
+
+
 def _prepare_megatron(p, device, precision):
     import torch
     import torch.distributed as dist
+    import torch.nn.functional as F
     from megatron.core import parallel_state
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
     from megatron.core.models.gpt.gpt_model import GPTModel
@@ -69,10 +84,43 @@ def _prepare_megatron(p, device, precision):
         add_bias_linear=m["add_bias_linear"],
         add_qkv_bias=p["special"]["add_qkv_bias"],
         gated_linear_unit=m["gated_linear_unit"],
+        # Qwen, Llama and Mixtral are SwiGLU; Pangu uses ungated GELU.
+        # A generic Megatron config defaults to GELU and would silently
+        # implement the wrong FFN for every SwiGLU model.
+        activation_func=(
+            (_checkpoint_silu_activation if m["gated_linear_unit"]
+             else _checkpoint_gelu_activation)
+            if p["special"]["recompute_activation_function"]
+            else (F.silu if m["gated_linear_unit"] else F.gelu)
+        ),
+        bias_activation_fusion=False,
+        qk_layernorm=p["special"]["qk_layernorm"],
+        recompute_granularity=(
+            "full" if p["special"]["recompute_granularity_full"] else None
+        ),
+        recompute_method=(
+            "uniform" if p["special"]["recompute_granularity_full"] else None
+        ),
+        recompute_num_layers=(
+            1 if p["special"]["recompute_granularity_full"] else None
+        ),
         num_moe_experts=moe["num_experts"] or None, moe_router_topk=moe["topk"],
+        moe_ffn_hidden_size=moe["moe_intermediate_size"] if moe["num_experts"] else None,
+        moe_shared_expert_intermediate_size=(
+            moe["n_shared_experts"] * moe["moe_intermediate_size"]
+            if moe["n_shared_experts"] else None
+        ),
+        moe_layer_freq=moe["layer_freq"],
+        moe_router_pre_softmax=p["special"]["moe_router_pre_softmax"],
+        moe_router_load_balancing_type=p["special"]["moe_router_load_balancing_type"],
+        moe_aux_loss_coeff=p["special"]["moe_aux_loss_coeff"],
         moe_token_dispatcher_type="alltoall" if t["ep"] > 1 else "allgather",
     )
-    layer_spec = get_gpt_layer_local_spec(cfg.num_moe_experts, False)
+    layer_spec = get_gpt_layer_local_spec(
+        cfg.num_moe_experts, False,
+        qk_layernorm=bool(p["special"]["qk_layernorm"]),
+        normalization=m["normalization"],
+    )
     if t["cp"] == 2:
         from .context_parallel import ContextParallelSDPAAttention
         layer_spec.submodules.self_attention.submodules.core_attention = ContextParallelSDPAAttention
@@ -84,6 +132,9 @@ def _prepare_megatron(p, device, precision):
         pre_process=parallel_state.is_pipeline_first_stage(),
         post_process=parallel_state.is_pipeline_last_stage(),
         share_embeddings_and_output_weights=False,
+        position_embedding_type=p["special"]["position_embedding_type"],
+        rotary_percent=1.0,
+        rotary_base=int(p["special"]["rotary_base"] or 10000),
     ).to(device)
     if precision != "fp32":
         from megatron.core.transformer.module import Float16Module

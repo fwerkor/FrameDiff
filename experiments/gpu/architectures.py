@@ -106,9 +106,10 @@ class _SwiGLU(nn.Module):
         self.gate_proj = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
         self.up_proj = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
         self.down_proj = nn.Linear(ffn, hidden, bias=m["add_bias_linear"])
+        self.act_fn = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
 class _BaichuanLayer(nn.Module):
@@ -175,9 +176,10 @@ class _GELUGatedFFN(nn.Module):
         self.linear = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
         self.linear_v = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
         self.linear_1 = nn.Linear(ffn, hidden, bias=m["add_bias_linear"])
+        self.act_fn = nn.GELU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.linear_1(F.gelu(self.linear(x)) * self.linear_v(x))
+        return self.linear_1(self.act_fn(self.linear(x)) * self.linear_v(x))
 
 
 class _GrokMoE(nn.Module):

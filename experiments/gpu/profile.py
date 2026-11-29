@@ -27,7 +27,7 @@ FAMILY = {
     "baichuan2": "baichuan2", "grok1": "grok1",
 }
 # Only the frameworks below have a native, reduced model implementation.
-MEGATRON_FAMILIES = {"qwen2", "llama", "mixtral"}
+MEGATRON_FAMILIES = {"qwen2", "qwen3", "llama", "mixtral", "gpt2", "deepseek_v3"}
 # Runtime-specific effects are explicitly checked, rather than treating
 # "successfully ran default code" as evidence that the mutation was exercised.
 CONFIG_KEYS = {
@@ -38,7 +38,7 @@ CONFIG_KEYS = {
     "first_k_dense_replace", "qk_layernorm",
     "embedding_multiplier_scale", "output_multiplier_scale",
     "moe_aux_loss_coeff", "moe_router_pre_softmax",
-    "moe_router_load_balancing_type", "moe_ffn_hidden_size",
+    "moe_router_load_balancing_type", "moe_ffn_hidden_size", "moe_layer_freq",
     "n_shared_experts", "kv_lora_rank", "q_lora_rank",
     "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim",
     "gated_linear_unit",
@@ -54,6 +54,8 @@ SPECIAL_VARIANTS = {
 RUNTIME_SUPPORTED = {
     "runtime_flash_attn_on",   # torch SDPA flash kernel preference; checked at runtime
     "runtime_recompute_granularity_full",  # HF gradient checkpointing
+    "runtime_recompute_activation_function_on",  # selective FFN activation rematerialization
+    "runtime_use_fused_rmsnorm_on",  # CUDA ATen fused rms_norm vs HF decomposed normalization
 }
 GPU_LIMITATIONS = {}
 
@@ -175,8 +177,15 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("mutation scope has no translated GPU effect: " + scope)
         if variant == "runtime_flash_attn_on":
             unsupported.append("flash-attention execution path not validated across these four bindings")
-        if variant in RUNTIME_SUPPORTED and variant == "runtime_recompute_granularity_full" and framework == "megatron-core":
-            unsupported.append("Megatron gradient checkpointing is not wired for this variant")
+        # Megatron uses its own TransformerConfig full-layer uniform
+        # activation checkpointing and selective activation rematerialization.
+        # Both have explicit native runtime implementations in stage.py.
+        if variant == "runtime_use_fused_rmsnorm_on" and (
+            framework == "megatron-core" or family == "gpt2"
+        ):
+            unsupported.append(
+                "no native ATen RMSNorm toggle: Megatron has its own norm spec / GPT2 is LayerNorm"
+            )
         if "num_moe_experts" in changes and family not in ("mixtral", "deepseek_v3", "grok1"):
             unsupported.append("MoE changes are not mapped for this architecture")
         if variant == "parallel_context_parallel_2":
@@ -188,10 +197,13 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("expert parallelism requires a native MoE model")
         if variant == "parallel_tp1" and int(c.get("tensor_model_parallel_size", 1)) == 1:
             unsupported.append("requested TP=1 equals ancestor topology (no effective mutation)")
-        if "qk_layernorm" in changes and family not in ("baichuan2", "grok1"):
-            unsupported.append("qk_layernorm variant unsupported by these reduced model bindings")
-        if "normalization" in changes and framework != "megatron-core" and family not in ("baichuan2", "grok1"):
-            unsupported.append("normalization variant has no validated native mapping for this HF architecture")
+        if "qk_layernorm" in changes and (
+            family == "gpt2" and framework != "megatron-core"
+            or family == "deepseek_v3" and framework != "megatron-core"
+        ):
+            unsupported.append("Q/K per-head RMSNorm is not mapped for HF MLA or fused GPT2 projections")
+        if "normalization" in changes and family == "gpt2":
+            unsupported.append("Pangu already uses LayerNorm: no numerical/structural change")
         if family == "deepseek_v3" and "num_query_groups" in changes:
             unsupported.append("HF DeepSeek MLA ties KV heads to Q heads; standalone GQA changes are not native")
         if family == "gpt2" and "num_query_groups" in changes and framework != "megatron-core":
@@ -206,14 +218,26 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("shared expert routing requires the native DeepSeek model")
         if changes & {"kv_lora_rank", "q_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"} and family != "deepseek_v3":
             unsupported.append("MLA structural changes require the native DeepSeek model")
-        if "gated_linear_unit" in changes and framework != "megatron-core":
-            unsupported.append("gated_linear_unit switch requires native Megatron GPT")
-        if "moe_router_pre_softmax" in changes and family != "grok1":
-            unsupported.append("router-softmax change needs native Grok architecture")
-        if "moe_router_load_balancing_type" in changes and family != "grok1":
+        # GLU configuration is implemented in the CUDA-native model builder
+        # for Baichuan, DeepSeek routed/dense FFN, GLM, Llama and Pangu.
+        # Other families have no original gated_linear_unit mutation.
+        routed_megatron = framework == "megatron-core" and family == "deepseek_v3"
+        if "moe_router_pre_softmax" in changes and family != "grok1" and not routed_megatron:
+            unsupported.append("router-softmax change needs native Grok or DeepSeek Megatron route")
+        if "moe_router_load_balancing_type" in changes and family != "grok1" and not routed_megatron:
             unsupported.append("router load balancing change is not mapped")
-        if "moe_aux_loss_coeff" in changes and family != "grok1":
+        if "moe_aux_loss_coeff" in changes and family != "grok1" and not routed_megatron:
             unsupported.append("router aux coefficient change is not mapped")
+        if "moe_layer_freq" in changes and not routed_megatron:
+            unsupported.append("periodic MoE layer frequency needs native Megatron")
+        if framework == "megatron-core" and family == "deepseek_v3" and changes & {
+            "kv_lora_rank", "q_lora_rank", "qk_head_dim", "qk_pos_emb_head_dim",
+            "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "kv_channels",
+        }:
+            unsupported.append(
+                "prepared DeepSeek source has multi_latent_attention=False; "
+                "standalone MLA projection mutations cannot affect its native GPT"
+            )
         if "moe_ffn_hidden_size" in changes and family not in ("grok1", "mixtral", "deepseek_v3"):
             unsupported.append("MoE intermediate size change is not mapped")
         if "embedding_multiplier_scale" in changes and family != "grok1":
@@ -283,6 +307,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         },
         "moe": {"num_experts": experts, "topk": topk,
                 "moe_intermediate_size": int(c.get("moe_ffn_hidden_size") or ffn), "n_shared_experts": int(c.get("n_shared_experts") or 0),
+                "layer_freq": int(c.get("moe_layer_freq") or 1),
                 "first_k_dense_replace": int(c.get("first_k_dense_replace") or 0),
                 "n_group": int(c.get("moe_router_num_groups") or 1),
                 "topk_group": min(int(c.get("moe_router_topk_group") or c.get("moe_router_num_groups") or 1), int(c.get("moe_router_num_groups") or 1))},
@@ -292,10 +317,18 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 "v_head_dim": int(c.get("v_head_dim") or 64)},
         "special": {
             "position_embedding_type": str(x.get("position_embedding_type", "alibi" if family == "baichuan2" else "rope")),
+            "rotary_base": (
+                float(c.get("rotary_base") or x.get("rotary_base"))
+                if (c.get("rotary_base") or x.get("rotary_base")) is not None
+                else None
+            ),
             "embedding_multiplier_scale": float(c.get("embedding_multiplier_scale") or x.get("embedding_multiplier_scale") or 1),
             "output_multiplier_scale": float(c.get("output_multiplier_scale") or x.get("output_multiplier_scale") or 1),
             "attn_output_multiplier": float(c.get("attn_output_multiplier") or x.get("attn_output_multiplier") or 1),
             "qk_layernorm": bool(c.get("qk_layernorm", features.get("qk_layernorm", False))),
+            "recompute_activation_function": variant == "runtime_recompute_activation_function_on",
+            "recompute_granularity_full": variant == "runtime_recompute_granularity_full",
+            "use_native_rmsnorm": variant == "runtime_use_fused_rmsnorm_on",
             "add_qkv_bias": bool(c.get("add_qkv_bias", c.get("add_bias_linear", False))),
             "moe_router_pre_softmax": bool(c.get("moe_router_pre_softmax", True)),
             "moe_router_load_balancing_type": str(c.get("moe_router_load_balancing_type") or "aux_loss"),
