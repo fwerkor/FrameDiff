@@ -43,7 +43,7 @@ Important limitations: The orchestration covers the GPU full-network
 four-stack campaign, including available component-output hooks via
 --trace-components. It does not run separate operator-level or historical
 Ascend PTA/MSA experiment families. At 2026-11-29 the original four-stack
-matrix has 893 statically mapped and 1,291 unsupported jobs; those unsupported
+matrix has 932 statically mapped and 1,252 unsupported jobs; those unsupported
 jobs are recorded, not executed. Two training steps are the scientific
 minimum to observe optimizer hyperparameter effects, not a converged
 loss trajectory. Set a longer --steps value for rigorous curves, from
@@ -176,6 +176,18 @@ their own acceptance tests.
 
 ### Expanded native CUDA implementation, 2026-11-29
 
+Actual fused RoPE forward/backward uses a dedicated Triton CUDA kernel
+with checked exact split-half VJP. It is wired into Qwen2, Qwen3, Llama,
+Yi, CodeLlama, Mixtral and the custom Grok native attention graphs.
+The code adapts native Hugging Face 4.x and 5.x attention forwards without
+changing model state_dict keys, and restores module dispatch on exceptions.
+GLM interleaved/partial RoPE, Pangu learned-absolute, Baichuan ALiBi, HF
+DeepSeek MLA and Megatron's separate kernel are not misrepresented as the
+same RoPE operation. Actual GPU acceptance on unist1 passed a direct
+forward/gradient comparison and two-step baseline/perturb on Qwen2, Yi,
+Mixtral and Grok. The per-frame output and gradients were checked on CPU
+for Llama variants as well.
+
 Triton fused SwiGLU activation-and-product forward/backward is now
 available for seven applicable model presets on PyTorch, DeepSpeed and
 Accelerate, with real CUDA fusion and analytic autograd (not a backend flag).
@@ -184,6 +196,19 @@ from the already-unfused ancestor, and remains classified as NO_OP. On free
 unist1 RTX3090, an actual CUDA test passed and two-step fused baseline/
 perturb trials passed for Qwen2, GLM4 and Baichuan2. Triton is required
 only for the fused ON variant on CUDA.
+
+The original prepared Mixtral ancestor has nonzero router auxiliary loss
+coefficient 0.02. HF's default silently disabled its routing loss; we now
+enable native Mixtral router supervision with exactly that coefficient.
+Coefficient 0, coefficient 0.01, and explicit balancing disabled are
+independent model training loss variants, checked against the exact auxiliary
+loss equation on HF4 and HF5 and through real RTX3090 baseline/perturb
+training. Grok and Mixtral also support the original added two shared
+experts structural mutation (real trainable dense gated FFNs beside routed
+experts), including native Megatron Mixtral shared expert configuration.
+Both frameworks and both model families passed actual small-scale GPU
+baseline/perturb trials for the shared expert variant. New expert weights
+are structural additions and must not be called fully ancestor-aligned.
 
 The full-network GPU code now includes true input-/post-layer and final
 RMSNorm-to-LayerNorm transitions, per-Q/K-head normalization, native ungated
@@ -217,8 +242,8 @@ not be transformed into fake PASS outcomes.
 The complete offline manifest audits 546 original prepared input directories
 (534 mutation directories + 12 ancestors) across four GPU stacks:
 **2,184 logical training jobs** and **4,368 baseline/perturb stages**.
-As of 2026-11-29, 893 have a native implementation mapping (237 each for
-PyTorch, DeepSpeed and Accelerate, 182 for Megatron) and 1,291
+As of 2026-11-29, 932 have a native implementation mapping (249 each for
+PyTorch, DeepSpeed and Accelerate, 185 for Megatron) and 1,252
 are reported UNSUPPORTED. These are static mappings and NOT counts of
 completed numerical tests. The previously cited 518 valid variants have
 no verifiable selection list in the current repository; all 534 original
