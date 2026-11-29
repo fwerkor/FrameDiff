@@ -113,3 +113,38 @@ def test_manifest_header_guard_rejects_changed_seed_or_gpu_assignments():
     manifest["gpu_ids"] = [0]
     with pytest.raises(ValueError, match="header or task list was modified"):
         verify_manifest(manifest)
+
+
+
+def test_paper_scale_rejects_one_step_optimizer_numerics():
+    # A single measured loss occurs before AdamW first updates the weights.
+    with pytest.raises(ValueError, match=">=2"):
+        create_manifest(
+            ["qwen2"], ["pytorch-native"], scale="paper",
+            gpu_ids=[0], workers=1, steps=1,
+            all_variants=False, selected_variants=["train_lr_1e_3"],
+        )
+
+
+
+def test_explicit_source_selection_does_not_invent_other_model_variants():
+    selection = {
+        "qwen2": ["ancestor", "train_lr_1e_3"],
+        "grok1": ["ancestor", "train_weight_decay_0", "config_num_moe_experts_8"],
+    }
+    manifest = create_manifest(
+        ["qwen2", "grok1"], list(FRAMEWORKS), scale="smoke",
+        gpu_ids=list(range(8)), workers=2,
+        all_variants=False, selection_by_model=selection,
+    )
+    assert manifest["original_prepared_inputs"] == 5
+    assert manifest["logical_jobs"] == 20
+    assert manifest["selection_by_model"] == selection
+    verify_manifest(manifest)
+    with pytest.raises(ValueError, match="ancestor first"):
+        create_manifest(
+            ["qwen2"], list(FRAMEWORKS), scale="smoke",
+            gpu_ids=list(range(8)), workers=1,
+            all_variants=False,
+            selection_by_model={"qwen2": ["train_lr_1e_3"]},
+        )

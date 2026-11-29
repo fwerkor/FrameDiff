@@ -296,7 +296,7 @@ def main() -> int:
     parser.add_argument("--gpus", default="0", help="comma-separated physical GPU indices")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--scale", choices=["paper", "smoke"], default="paper")
-    parser.add_argument("--steps", type=int, default=1)
+    parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--seed", type=int, default=43)
     parser.add_argument("--epsilon", type=float, default=1e-5)
     parser.add_argument("--timeout", type=int, default=3600)
@@ -327,6 +327,11 @@ def main() -> int:
         args.seed = frozen["seed"]
         args.epsilon = frozen["epsilon"]
         args.workers = frozen["workers"]
+    if args.scale == "paper" and args.steps < 2:
+        parser.error(
+            "paper-scale needs >=2 steps; a one-step loss cannot reveal "
+            "an optimizer-step learning rate or weight decay change"
+        )
     selected_models = run._select(args.models, models())
     frameworks = run._select(args.frameworks, list(FRAMEWORKS))
     variant_names = [x for x in args.variants.split(",") if x]
@@ -334,9 +339,21 @@ def main() -> int:
     framework_env = json.loads(args.framework_env.read_text(encoding="utf-8")) if args.framework_env else {}
     if set(framework_env) - set(FRAMEWORKS):
         parser.error("framework-env contains unrecognized framework")
-    tasks = build_tasks(selected_models=selected_models, frameworks=frameworks,
-                        all_variants=args.all_variants, requested_variants=variant_names,
-                        scale=args.scale, steps=args.steps, seed=args.seed, epsilon=args.epsilon)
+    if args.frozen_manifest and frozen.get("selection_by_model") is not None:
+        # The valid-paper subset, if supplied by an external audited source,
+        # is model-specific. Never infer it from a global variant-name filter.
+        tasks = [
+            Task(j["model"], j["framework"], j["variant"],
+                 j["world_size"],
+                 tuple(profile(j["model"], j["variant"], j["framework"],
+                               scale=args.scale, steps=args.steps, seed=args.seed,
+                               perturb_eps=args.epsilon)["unsupported"]))
+            for j in frozen["jobs"]
+        ]
+    else:
+        tasks = build_tasks(selected_models=selected_models, frameworks=frameworks,
+                            all_variants=args.all_variants, requested_variants=variant_names,
+                            scale=args.scale, steps=args.steps, seed=args.seed, epsilon=args.epsilon)
     if args.frozen_manifest:
         selected = [(t.model, t.framework, t.variant) for t in tasks]
         expected = [(j["model"], j["framework"], j["variant"]) for j in frozen["jobs"]]

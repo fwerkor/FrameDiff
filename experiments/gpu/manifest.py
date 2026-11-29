@@ -25,6 +25,7 @@ def create_manifest(
     scale: str, gpu_ids: list[int], workers: int,
     seed: int = 43, steps: int = 1, perturb_eps: float = 1e-5,
     all_variants: bool = True, selected_variants: list[str] | None = None,
+    selection_by_model: dict[str, list[str]] | None = None,
 ) -> dict:
     if not selected_models or not frameworks or len(gpu_ids) < 1:
         raise ValueError("nonempty models, frameworks and GPU indices are required")
@@ -36,11 +37,29 @@ def create_manifest(
         raise ValueError("GPU indices must be unique nonnegative integers")
     if workers < 1 or steps < 1 or perturb_eps <= 0:
         raise ValueError("invalid worker count, steps or epsilon")
+    if scale == "paper" and steps < 2:
+        raise ValueError(
+            "paper-scale experiments need >=2 training steps so optimizer "
+            "mutations affect at least one measured post-update loss; "
+            "single-step runs are smoke-only"
+        )
+    if selection_by_model is not None:
+        if set(selection_by_model) != set(selected_models):
+            raise ValueError("explicit model selection must contain exactly the requested model names")
+        if all_variants:
+            raise ValueError("explicit selection_by_model cannot be combined with all_variants")
+        if selected_variants:
+            raise ValueError("explicit selection_by_model cannot be combined with global variants")
     jobs = []
     source_counts = {}
     for model in selected_models:
         available = variants(model)
-        chosen = available if all_variants else list(dict.fromkeys(["ancestor", *(selected_variants or [])]))
+        if selection_by_model is not None:
+            chosen = list(selection_by_model[model])
+            if not chosen or chosen[0] != "ancestor" or len(chosen) != len(set(chosen)):
+                raise ValueError("explicit model selection requires ancestor first and unique entries")
+        else:
+            chosen = available if all_variants else list(dict.fromkeys(["ancestor", *(selected_variants or [])]))
         if set(chosen) - set(available):
             raise ValueError("unknown variant in " + model)
         source_counts[model] = len(chosen)
@@ -87,11 +106,12 @@ def create_manifest(
         "scale": scale, "seed": seed, "steps": steps, "epsilon": perturb_eps,
         "all_variants": all_variants,
         "selected_variants": selected_variants or [],
+        "selection_by_model": selection_by_model,
         "gpu_ids": gpu_ids, "workers": workers,
         "status_counts": summary,
         "jobs": jobs,
         "paper_518_selection_verified": False,
-        "paper_518_note": "518 valid variants in manuscript not reconciled with 534 generated non-ancestor mutation directories. No exclusions were invented.",
+        "paper_518_note": "The previously cited 518 valid-variant count is not backed by a selection list in this source tree. All 534 generated non-ancestor mutations are retained; no 16 exclusions were invented.",
     }
     manifest["manifest_sha256"] = digest(manifest)
     return manifest
@@ -160,16 +180,22 @@ def main() -> int:
     parser.add_argument("--frameworks", default="all")
     parser.add_argument("--variants", default="")
     parser.add_argument("--all-variants", action="store_true")
+    parser.add_argument("--selection-file", type=Path,
+                        help="JSON: model name -> ordered list of existing variants, ancestor first; never guess a 518 subset")
     parser.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--scale", choices=("paper", "smoke"), default="paper")
-    parser.add_argument("--steps", type=int, default=1)
+    parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--seed", type=int, default=43)
     parser.add_argument("--epsilon", type=float, default=1e-5)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--summary", type=Path)
     args = parser.parse_args()
-    selected_models = models() if args.models == "all" else args.models.split(",")
+    selection = json.loads(args.selection_file.read_text(encoding="utf-8")) if args.selection_file else None
+    if selection is not None and not isinstance(selection, dict):
+        parser.error("--selection-file must contain a JSON object of model -> list of variant names")
+    selected_models = (list(selection) if selection is not None and args.models == "all"
+                       else models() if args.models == "all" else args.models.split(","))
     selected_frameworks = list(FRAMEWORKS) if args.frameworks == "all" else args.frameworks.split(",")
     manifest = create_manifest(
         selected_models, selected_frameworks, scale=args.scale,
@@ -177,6 +203,7 @@ def main() -> int:
         seed=args.seed, steps=args.steps, perturb_eps=args.epsilon,
         all_variants=args.all_variants,
         selected_variants=[v for v in args.variants.split(",") if v],
+        selection_by_model=selection,
     )
     verify_manifest(manifest)
     args.output.parent.mkdir(parents=True, exist_ok=True)
