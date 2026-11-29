@@ -345,7 +345,7 @@ def main() -> int:
     parser.add_argument("--skip-analysis", action="store_true", help="scheduler-only: avoid concurrent writes to shared summary")
     parser.add_argument("--max-variants", type=int)
     parser.add_argument("--scale", choices=["paper", "smoke"], default="paper")
-    parser.add_argument("--steps", type=int, default=1)
+    parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--seed", type=int, default=43)
     parser.add_argument("--epsilon", type=float, default=1e-5)
     parser.add_argument("--output-root", type=Path, default=OUTPUT_DEFAULT)
@@ -372,6 +372,8 @@ def main() -> int:
         return 0
     if args.steps < 1 or args.epsilon <= 0 or args.timeout <= 0:
         parser.error("steps, epsilon and timeout must all be positive")
+    if args.scale == "paper" and args.steps < 2:
+        parser.error("paper-scale needs >=2 steps for optimizer effects; use --scale smoke for one step")
     frameworks = _select(args.frameworks, list(FRAMEWORKS))
     requested_variants = [v for v in args.variants.split(",") if v]
     results = execute(

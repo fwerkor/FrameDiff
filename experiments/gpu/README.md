@@ -135,8 +135,9 @@ The complete offline manifest audits 546 original prepared input directories
 Of the jobs, 661 have a current native implementation mapping (189 each
 on PyTorch, DeepSpeed and Accelerate, 94 on Megatron-Core); 1,523
 are reported UNSUPPORTED. These are static mappings and NOT counts of
-completed numerical tests. The ICSE manuscript's 518 valid variants have
-not yet been reconciled with the original 534 prepared mutation directories;
+completed numerical tests. The previously cited 518 valid variants have
+no verifiable selection list in the current repository; all 534 original
+prepared mutation directories are retained;
 the manifest does not guess which 16 were excluded.
 Other original variants remain UNSUPPORTED rather than silently ignored.
 
@@ -236,3 +237,36 @@ All GPU stages require real `runtime_environment.json`, `step.csv`,
 `result.csv`, `trace_index.json` and `sampled_output.pt` before
 a PASS or resume can be accepted. The frozen manifest has both
 per-task and manifest-wide SHA-256 checks.
+
+
+### Research validity of optimizer variations
+
+A training iteration logs loss before its optimizer update. Consequently,
+one-step runs cannot test train_lr_1e_3 or train_weight_decay_0 effects on
+the observed loss. The paper campaign enforces at least two steps;
+one-step calibration runs must use --scale smoke. For trustworthy trajectory
+comparisons, increase --steps and report convergence curves rather than
+interpreting one post-update loss as a fully converged outcome.
+
+### Model-specific reviewed source selection
+
+A researcher may provide a reviewed JSON mapping of original model names to
+specific prepared variant names. Each model's list must begin with "ancestor".
+Example (this is only an example, not a claimed 518-variant research selection):
+
+    {
+      "qwen2": ["ancestor", "train_lr_1e_3"],
+      "grok1": ["ancestor", "train_weight_decay_0"]
+    }
+
+Write it to reviewed-selection.json and freeze a corresponding campaign:
+
+    python -m experiments.gpu.manifest --selection-file reviewed-selection.json       --scale paper --steps 2 --output /path/to/manifest.json
+
+The scheduler accepts that exact model-specific frozen manifest. No arbitrary
+16-variant exclusions are introduced to reconcile the previously cited 518
+number with 534 actual generated mutations.
+
+Source metadata audit (no GPU):
+
+    python -m experiments.gpu.reconcile_variants       --output /path/to/rq3-source.json       --summary /path/to/rq3-source.md
