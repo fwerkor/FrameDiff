@@ -113,13 +113,13 @@ def build_hf_model(p: dict):
         return _finish(LlamaForCausalLM(LlamaConfig(**common, rms_norm_eps=m["layernorm_epsilon"], attention_bias=p["special"]["add_qkv_bias"])), p)
     if family == "glm":
         from transformers import GlmConfig, GlmForCausalLM
-        return _finish(GlmForCausalLM(GlmConfig(**common, head_dim=m["hidden_size"] // m["num_attention_heads"], pad_token_id=0, attention_bias=p["special"]["add_qkv_bias"])), p)
+        return _finish(GlmForCausalLM(GlmConfig(**common, head_dim=m["hidden_size"] // m["num_attention_heads"], pad_token_id=0, rms_norm_eps=m["layernorm_epsilon"], attention_bias=p["special"]["add_qkv_bias"])), p)
     if family == "gpt2":
         from transformers import GPT2Config, GPT2LMHeadModel
-        return _finish(GPT2LMHeadModel(GPT2Config(vocab_size=m["vocab_size"], n_embd=m["hidden_size"], n_layer=m["num_layers"], n_head=m["num_attention_heads"], n_positions=m["max_position_embeddings"], n_inner=m["ffn_hidden_size"], resid_pdrop=0.0, attn_pdrop=0.0, embd_pdrop=0.0)), p)
+        return _finish(GPT2LMHeadModel(GPT2Config(vocab_size=m["vocab_size"], n_embd=m["hidden_size"], n_layer=m["num_layers"], n_head=m["num_attention_heads"], n_positions=m["max_position_embeddings"], n_inner=m["ffn_hidden_size"], layer_norm_epsilon=m["layernorm_epsilon"], resid_pdrop=0.0, attn_pdrop=0.0, embd_pdrop=0.0)), p)
     if family == "mixtral":
         from transformers import MixtralConfig, MixtralForCausalLM
-        return _finish(MixtralForCausalLM(MixtralConfig(**{**common, "intermediate_size": moe["moe_intermediate_size"]}, num_local_experts=max(1, moe["num_experts"]), num_experts_per_tok=moe["topk"], output_router_logits=False)), p)
+        return _finish(MixtralForCausalLM(MixtralConfig(**{**common, "intermediate_size": moe["moe_intermediate_size"]}, num_local_experts=max(1, moe["num_experts"]), num_experts_per_tok=moe["topk"], rms_norm_eps=m["layernorm_epsilon"], output_router_logits=False)), p)
     if family == "deepseek_v3":
         from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
         return _finish(DeepseekV3ForCausalLM(DeepseekV3Config(
@@ -139,6 +139,6 @@ def build_hf_model(p: dict):
             qk_nope_head_dim=mla["qk_nope_head_dim"],
             v_head_dim=mla["v_head_dim"],
             max_position_embeddings=m["max_position_embeddings"],
-            attention_dropout=m["attention_dropout"], attention_bias=p["special"]["add_qkv_bias"], use_cache=False,
+            attention_dropout=m["attention_dropout"], attention_bias=p["special"]["add_qkv_bias"], rms_norm_eps=m["layernorm_epsilon"], use_cache=False,
         )), p)
     raise NotImplementedError("Architecture not implemented by native transformers: " + str(family))

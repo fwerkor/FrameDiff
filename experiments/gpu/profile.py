@@ -193,6 +193,10 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("normalization variant has no validated native mapping for this HF architecture")
         if family == "deepseek_v3" and "num_query_groups" in changes:
             unsupported.append("HF DeepSeek MLA ties KV heads to Q heads; standalone GQA changes are not native")
+        if family == "gpt2" and "num_query_groups" in changes and framework != "megatron-core":
+            unsupported.append(
+                "HF GPT2 attention has no GQA/KV-group projection: mutation is a native no-op"
+            )
         if family == "baichuan2" and "num_query_groups" in changes and int(c.get("num_query_groups", c.get("num_attention_heads", 1))) > int(c.get("num_attention_heads", 1)):
             unsupported.append("KV groups exceed heads")
         if "first_k_dense_replace" in changes and family != "deepseek_v3":

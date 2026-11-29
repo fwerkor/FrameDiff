@@ -148,3 +148,16 @@ def test_megatron_cp2_is_real_two_gpu_only():
     assert not p["unsupported"]
     assert profile("qwen2", "parallel_context_parallel_2", "pytorch-native")["unsupported"]
     assert profile("grok1", "parallel_context_parallel_2", "megatron-core")["unsupported"]
+
+
+
+def test_pangu_gpt2_gqa_variants_must_not_be_reported_as_executed():
+    # Native HF GPT2 performs full multi-head attention and silently ignores
+    # num_key_value_heads. A runnable profile would falsify RQ3 attribution.
+    for name in (
+        "config_num_query_groups_1",
+        "config_num_query_groups_half",
+        "config_num_query_groups_equal_heads",
+    ):
+        p = profile("pangu", name, "pytorch-native", scale="smoke")
+        assert any("no GQA" in reason for reason in p["unsupported"])
