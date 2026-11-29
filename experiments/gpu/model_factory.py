@@ -465,6 +465,119 @@ def _configure_fused_swiglu(model, p):
     return model
 
 
+def _configure_fused_rotary(model, p):
+    """Patch each actual HF attention forward to call a fused CUDA RoPE op.
+
+    Transformers imports apply_rotary_pos_emb as a module-level function,
+    rather than receiving it as a config-controlled layer. Use a scoped
+    replacement during the native attention forward to keep state_dict
+    keys identical to ancestor and restore the implementation on errors.
+    FrameDiff executes each model in its own GPU worker process; the lock
+    prevents overlapping mutated attention dispatch within that worker.
+    """
+    if not p["special"]["use_fused_rotary"]:
+        return model
+    if p["family"] == "grok1":
+        # Custom Grok has a native split-half RoPE whose trig tables match
+        # fused_rope_tensor. Toggle its actual CUDA attention kernel.
+        for layer in model.model.layers:
+            layer.self_attn.use_fused_rotary = True
+        return model
+    from .fused_rope import apply_fused_rope
+
+    # One lock per code-bearing module, shared across all adapted modules.
+    # HF kernels are referenced by a module global, so simply setting
+    # model.config.use_fused_rotary would be a silent no-op.
+    from . import fused_rope
+    lock = fused_rope._GLOBAL_PATCH_LOCK
+    count = 0
+    for layer in model.model.layers:
+        attention = getattr(layer, "self_attn", None)
+        if attention is None:
+            raise RuntimeError("fused RoPE requires an actual native attention module")
+        bound = attention.forward
+        implementation = bound.__func__
+        # Transformers 4.x adds deprecate_kwarg wrappers, whose *outer*
+        # function globals don't contain apply_rotary_pos_emb even though
+        # the delegated native attention forward does. Follow __wrapped__
+        # without changing original native callable identity.
+        while "apply_rotary_pos_emb" not in implementation.__globals__:
+            next_fn = getattr(implementation, "__wrapped__", None)
+            if next_fn is None:
+                raise RuntimeError(
+                    "native " + type(attention).__name__
+                    + " does not dispatch standard RoPE"
+                )
+            implementation = next_fn
+        namespace = implementation.__globals__
+        def _with_fused_rotary(*args, _original=bound, _namespace=namespace, **kwargs):
+            with lock:
+                prior = _namespace["apply_rotary_pos_emb"]
+                _namespace["apply_rotary_pos_emb"] = apply_fused_rope
+                try:
+                    return _original(*args, **kwargs)
+                finally:
+                    _namespace["apply_rotary_pos_emb"] = prior
+        attention.forward = _with_fused_rotary
+        count += 1
+    if count != p["model"]["num_layers"]:
+        raise RuntimeError("fused RoPE did not reach every transformer block")
+    return model
+
+
+def _configure_mixtral_shared_experts(model, p):
+    """Add the original n_shared_experts MoE structural mutation to Mixtral.
+
+    Shared experts are dense SwiGLU applied to every token in addition to
+    sparse routed experts. The native router and its losses are preserved.
+    This mutation creates new parameters; no exact full ancestor-state
+    alignment can be claimed, but existing routed weights keep their names.
+    """
+    if p["family"] != "mixtral" or not p["moe"]["n_shared_experts"]:
+        return model
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    count = int(p["moe"]["n_shared_experts"])
+    intermediate = int(p["moe"]["moe_intermediate_size"]) * count
+    hidden = int(p["model"]["hidden_size"])
+
+    class SharedSwiGLU(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(hidden, intermediate, bias=False)
+            self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+            self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+        def forward(self, x):
+            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    n = 0
+    for layer in model.model.layers:
+        # Transformers 4.x names this native module block_sparse_moe;
+        # Transformers 5.x moved it to mlp. Both retain its routed experts.
+        moemlp = getattr(layer, "mlp", None)
+        if moemlp is None:
+            moemlp = getattr(layer, "block_sparse_moe", None)
+        if moemlp is None:
+            raise RuntimeError("Mixtral has no native routed expert block")
+        # Don't reparent the original MoE, or else its state_dict paths
+        # would change and baseline-vs-mutant alignment would worsen.
+        moemlp.shared_experts = SharedSwiGLU()
+        original = moemlp.forward
+        shared = moemlp.shared_experts
+        def _with_shared(*args, _original=original, _shared=shared, **kwargs):
+            result = _original(*args, **kwargs)
+            addition = _shared(args[0])
+            if isinstance(result, tuple):
+                return (result[0] + addition, *result[1:])
+            return result + addition
+        moemlp.forward = _with_shared
+        n += 1
+    if n != p["model"]["num_layers"]:
+        raise RuntimeError("failed to add shared experts to every Mixtral layer")
+    return model
+
+
 def _finish(model, p):
     # Distinct custom Baichuan/Grok architecture bindings already control
     # QKV and general biases, normalization and Q/K RMSNorm at construction.
@@ -475,7 +588,8 @@ def _finish(model, p):
             model = _configure_gated_mlp(model, p)
         model = _configure_activation_recompute(model, p)
         model = _configure_native_rmsnorm(model, p)
-        return _configure_fused_swiglu(model, p)
+        model = _configure_fused_swiglu(model, p)
+        return _configure_fused_rotary(model, p)
     model = _configure_projection_bias(model, p)
     model = _configure_normalization(model, p)
     if p["family"] not in ("deepseek_v3", "gpt2"):
@@ -486,7 +600,9 @@ def _finish(model, p):
         model = _configure_gated_mlp(model, p)
     model = _configure_activation_recompute(model, p)
     model = _configure_native_rmsnorm(model, p)
-    return _configure_fused_swiglu(model, p)
+    model = _configure_fused_swiglu(model, p)
+    model = _configure_mixtral_shared_experts(model, p)
+    return _configure_fused_rotary(model, p)
 
 def build_hf_model(p: dict):
     family = p["family"]
@@ -527,7 +643,18 @@ def build_hf_model(p: dict):
         return _finish(GPT2LMHeadModel(GPT2Config(vocab_size=m["vocab_size"], n_embd=m["hidden_size"], n_layer=m["num_layers"], n_head=m["num_attention_heads"], n_positions=m["max_position_embeddings"], n_inner=m["ffn_hidden_size"], layer_norm_epsilon=m["layernorm_epsilon"], resid_pdrop=0.0, attn_pdrop=0.0, embd_pdrop=0.0)), p)
     if family == "mixtral":
         from transformers import MixtralConfig, MixtralForCausalLM
-        return _finish(MixtralForCausalLM(MixtralConfig(**{**common, **optional_rope, "intermediate_size": moe["moe_intermediate_size"]}, num_local_experts=max(1, moe["num_experts"]), num_experts_per_tok=moe["topk"], rms_norm_eps=m["layernorm_epsilon"], output_router_logits=False)), p)
+        return _finish(MixtralForCausalLM(MixtralConfig(
+            **{**common, **optional_rope, "intermediate_size": moe["moe_intermediate_size"]},
+            num_local_experts=max(1, moe["num_experts"]),
+            num_experts_per_tok=moe["topk"],
+            rms_norm_eps=m["layernorm_epsilon"],
+            # The original prepared Mixtral ancestor requests aux_loss=0.02,
+            # not HF's default loss-without-router-supervision.
+            output_router_logits=(
+                p["special"]["moe_router_load_balancing_type"] == "aux_loss"
+            ),
+            router_aux_loss_coef=p["special"]["moe_aux_loss_coeff"],
+        )), p)
     if family == "deepseek_v3":
         from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
         return _finish(DeepseekV3ForCausalLM(DeepseekV3Config(

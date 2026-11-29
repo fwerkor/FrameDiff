@@ -56,6 +56,7 @@ RUNTIME_SUPPORTED = {
     "runtime_recompute_granularity_full",  # HF gradient checkpointing
     "runtime_recompute_activation_function_on",  # selective FFN activation rematerialization
     "runtime_use_fused_rmsnorm_on",  # CUDA ATen fused rms_norm vs HF decomposed normalization
+    "runtime_use_fused_rotary_pos_emb_on",  # true Triton fused rotary for HF RoPE
 }
 GPU_LIMITATIONS = {}
 
@@ -73,7 +74,7 @@ def implementation_sha256() -> str:
                  "stage.py", "context_parallel.py", "run.py",
                  "scheduler.py", "manifest.py", "campaign.py",
                  "reconcile_variants.py", "validate_models.py",
-                 "fused_swiglu.py"):
+                 "fused_swiglu.py", "fused_rope.py"):
         digest.update(name.encode("utf-8") + b"\0")
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -181,6 +182,14 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         # Megatron uses its own TransformerConfig full-layer uniform
         # activation checkpointing and selective activation rematerialization.
         # Both have explicit native runtime implementations in stage.py.
+        if variant == "runtime_use_fused_rotary_pos_emb_on" and (
+            framework == "megatron-core"
+            or family not in ("qwen2", "qwen3", "llama", "mixtral", "grok1")
+        ):
+            unsupported.append(
+                 "Triton fused standard RoPE only qualified for native "
+                "Llama/Qwen/Mixtral/Grok, not ALiBi/learned-absolute/GLM/MLA/Megatron"
+            )
         if variant in ("mlp_swiglu_fusion_on", "mlp_swiglu_fusion_off"):
             if variant == "mlp_swiglu_fusion_off":
                 unsupported.append("NO_OP: fused SwiGLU disabled already in baseline CUDA graph")
@@ -222,8 +231,10 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("KV groups exceed heads")
         if "first_k_dense_replace" in changes and family != "deepseek_v3":
             unsupported.append("first_k_dense_replace is not implemented for this model")
-        if "n_shared_experts" in changes and family != "deepseek_v3":
-            unsupported.append("shared expert routing requires the native DeepSeek model")
+        if "n_shared_experts" in changes and family not in (
+            "deepseek_v3", "mixtral", "grok1"
+        ):
+            unsupported.append("shared expert routing not mapped for this architecture")
         if changes & {"kv_lora_rank", "q_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim"} and family != "deepseek_v3":
             unsupported.append("MLA structural changes require the native DeepSeek model")
         # GLU configuration is implemented in the CUDA-native model builder
@@ -232,9 +243,14 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         routed_megatron = framework == "megatron-core" and family == "deepseek_v3"
         if "moe_router_pre_softmax" in changes and family != "grok1" and not routed_megatron:
             unsupported.append("router-softmax change needs native Grok or DeepSeek Megatron route")
-        if "moe_router_load_balancing_type" in changes and family != "grok1" and not routed_megatron:
+        native_mixtral_router = family == "mixtral" and framework != "megatron-core"
+        if "moe_router_load_balancing_type" in changes and (
+            family not in ("grok1",) and not routed_megatron and not native_mixtral_router
+        ):
             unsupported.append("router load balancing change is not mapped")
-        if "moe_aux_loss_coeff" in changes and family != "grok1" and not routed_megatron:
+        if "moe_aux_loss_coeff" in changes and (
+            family not in ("grok1", "mixtral") and not routed_megatron
+        ):
             unsupported.append("router aux coefficient change is not mapped")
         if "moe_layer_freq" in changes and not routed_megatron:
             unsupported.append("periodic MoE layer frequency needs native Megatron")
@@ -338,6 +354,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             "recompute_granularity_full": variant == "runtime_recompute_granularity_full",
             "use_native_rmsnorm": variant == "runtime_use_fused_rmsnorm_on",
             "use_fused_swiglu": bool(c.get("use_fused_swiglu", False)),
+            "use_fused_rotary": variant == "runtime_use_fused_rotary_pos_emb_on",
             "add_qkv_bias": bool(c.get("add_qkv_bias", c.get("add_bias_linear", False))),
             "moe_router_pre_softmax": bool(c.get("moe_router_pre_softmax", True)),
             "moe_router_load_balancing_type": str(c.get("moe_router_load_balancing_type") or "aux_loss"),

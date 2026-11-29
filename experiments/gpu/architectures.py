@@ -37,7 +37,8 @@ def _norm(kind: str, hidden: int, eps: float) -> nn.Module:
     raise ValueError("unsupported normalization: " + kind)
 
 
-def _rotary(q: torch.Tensor, k: torch.Tensor, base: float = 10_000) -> tuple[torch.Tensor, torch.Tensor]:
+def _rotary(q: torch.Tensor, k: torch.Tensor, base: float = 10_000, *,
+            fused: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     head = q.shape[-1]
     if head % 2:
         raise ValueError("rotary head dimension must be even")
@@ -47,6 +48,14 @@ def _rotary(q: torch.Tensor, k: torch.Tensor, base: float = 10_000) -> tuple[tor
     angles = torch.outer(pos, inv)
     cos = angles.cos().to(q.dtype).view(1, 1, seq, head // 2)
     sin = angles.sin().to(q.dtype).view(1, 1, seq, head // 2)
+    if fused:
+        from .fused_rope import fused_rope_tensor
+        full_cos = torch.cat((cos, cos), dim=-1)
+        full_sin = torch.cat((sin, sin), dim=-1)
+        return (
+            fused_rope_tensor(q, full_cos.expand_as(q), full_sin.expand_as(q)),
+            fused_rope_tensor(k, full_cos.expand_as(k), full_sin.expand_as(k)),
+        )
     def apply(t):
         left, right = t.chunk(2, -1)
         return torch.cat((left * cos - right * sin, right * cos + left * sin), -1)
@@ -149,6 +158,7 @@ class _GrokAttention(nn.Module):
         self.value = nn.Linear(hidden, self.groups * self.dim, bias=qkv_bias)
         self.linear = nn.Linear(hidden, hidden, bias=m["add_bias_linear"])
         self.output_multiplier = output_multiplier
+        self.use_fused_rotary = False
         self.q_norm = _RMSNorm(self.dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
         self.k_norm = _RMSNorm(self.dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
 
@@ -159,7 +169,7 @@ class _GrokAttention(nn.Module):
         q = self.q_norm(head(self.query(x), self.heads))
         k = self.k_norm(head(self.key(x), self.groups))
         v = head(self.value(x), self.groups)
-        q, k = _rotary(q, k)
+        q, k = _rotary(q, k, fused=self.use_fused_rotary)
         if self.groups != self.heads:
             factor = self.heads // self.groups
             k = k.repeat_interleave(factor, dim=1)
@@ -193,6 +203,12 @@ class _GrokMoE(nn.Module):
         self.last_aux_loss = None
         self.router = nn.Linear(m["hidden_size"], self.expert_count, bias=False)
         self.experts = nn.ModuleList([_GELUGatedFFN(m, moe["moe_intermediate_size"]) for _ in range(self.expert_count)])
+        # Source n_shared_experts mutation adds a dense FFN applied to all
+        # tokens beside the routed Grok experts, with its own trainable weights.
+        self.shared_experts = (
+            _GELUGatedFFN(m, moe["moe_intermediate_size"] * int(moe["n_shared_experts"]))
+            if moe["n_shared_experts"] else None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
@@ -219,7 +235,10 @@ class _GrokMoE(nn.Module):
             out = expert(flat.index_select(0, row))
             weight = scores[row, slot].to(out.dtype).unsqueeze(-1)
             output.index_add_(0, row, out * weight)
-        return output.view(shape)
+        combined = output.view(shape)
+        if self.shared_experts is not None:
+            combined = combined + self.shared_experts(x)
+        return combined
 
 
 class _GrokLayer(nn.Module):
