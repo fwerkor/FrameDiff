@@ -43,7 +43,7 @@ Important limitations: The orchestration covers the GPU full-network
 four-stack campaign, including available component-output hooks via
 --trace-components. It does not run separate operator-level or historical
 Ascend PTA/MSA experiment families. At 2026-11-29 the original four-stack
-matrix has 872 statically mapped and 1,312 unsupported jobs; those unsupported
+matrix has 893 statically mapped and 1,291 unsupported jobs; those unsupported
 jobs are recorded, not executed. Two training steps are the scientific
 minimum to observe optimizer hyperparameter effects, not a converged
 loss trajectory. Set a longer --steps value for rigorous curves, from
@@ -176,6 +176,15 @@ their own acceptance tests.
 
 ### Expanded native CUDA implementation, 2026-11-29
 
+Triton fused SwiGLU activation-and-product forward/backward is now
+available for seven applicable model presets on PyTorch, DeepSpeed and
+Accelerate, with real CUDA fusion and analytic autograd (not a backend flag).
+The original "fusion off" mutation cannot produce a single-factor change
+from the already-unfused ancestor, and remains classified as NO_OP. On free
+unist1 RTX3090, an actual CUDA test passed and two-step fused baseline/
+perturb trials passed for Qwen2, GLM4 and Baichuan2. Triton is required
+only for the fused ON variant on CUDA.
+
 The full-network GPU code now includes true input-/post-layer and final
 RMSNorm-to-LayerNorm transitions, per-Q/K-head normalization, native ungated
 MLPs across the Baichuan, Yi, GLM, Pangu, and DeepSeek FFN variants,
@@ -208,8 +217,8 @@ not be transformed into fake PASS outcomes.
 The complete offline manifest audits 546 original prepared input directories
 (534 mutation directories + 12 ancestors) across four GPU stacks:
 **2,184 logical training jobs** and **4,368 baseline/perturb stages**.
-As of 2026-11-29, 872 have a native implementation mapping (230 each for
-PyTorch, DeepSpeed and Accelerate, 182 for Megatron) and 1,312
+As of 2026-11-29, 893 have a native implementation mapping (237 each for
+PyTorch, DeepSpeed and Accelerate, 182 for Megatron) and 1,291
 are reported UNSUPPORTED. These are static mappings and NOT counts of
 completed numerical tests. The previously cited 518 valid variants have
 no verifiable selection list in the current repository; all 534 original
