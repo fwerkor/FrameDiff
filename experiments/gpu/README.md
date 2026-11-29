@@ -15,6 +15,51 @@ Ascend-only flags, and unavailable distributed paths produce `UNSUPPORTED` in
 to verify integration; use `--scale paper` for the model configuration scale
 used in the ICSE artifact.
 
+## Single-command eight-GPU full-network campaign (recommended)
+
+After exclusive ownership of all requested NVIDIA GPUs is confirmed, run
+one command at the repository root. No separate manifest or scheduler commands
+are needed:
+
+    DS_BUILD_OPS=0 python -m experiments.gpu.campaign --root /large-disk/framediff-four-stack --gpus 0,1,2,3,4,5,6,7 --workers 2 --steps 2 --trace-components
+
+The command freezes all 12 original model families (546 original configs,
+including ancestors), audits the source-tree mutation count, verifies all
+four native Python environments, refuses occupied GPUs, runs the CPU
+constructor preflight, schedules ancestor-before-variant baseline and
+perturbation training, then produces status/analysis reports. The --root
+directory contains plan/, output/ and records/, and can be reused by
+repeating the identical command to resume interrupted training. Code,
+input or frozen-parameter changes require a new root, so old results cannot
+be silently mixed. Concurrent launches into one root are prevented by a lock.
+
+For dry-run preflight (no GPU imports, allocation or training), append
+--dry-run to the command. For a verified research selection, use
+--selection-file /path/to/reviewed-selection.json to replace the default
+all-original-inputs matrix. Use --require-all-supported to make the command
+refuse any task matrix containing unsupported mappings before touching GPUs.
+
+Important limitations: The orchestration covers the GPU full-network
+four-stack campaign, including available component-output hooks via
+--trace-components. It does not run separate operator-level or historical
+Ascend PTA/MSA experiment families. At 2026-11-29 the original four-stack
+matrix has 652 statically mapped and 1,532 unsupported jobs; those unsupported
+jobs are recorded, not executed. Two training steps are the scientific
+minimum to observe optimizer hyperparameter effects, not a converged
+loss trajectory. Set a longer --steps value for rigorous curves, from
+the first run onward. Occupancy checks cannot detect other operators who
+will launch conflicting jobs later; reserve the eight GPUs exclusively.
+
+The preinstalled unist2 isolated environment, if still present, allows the
+following copy-paste command without any manual Python package preparation:
+
+    cd /home/yanzhou/cyh/framediff-formal-20261129/src && DS_BUILD_OPS=0 /home/yanzhou/cyh/framediff-formal-20261129/env/python312/bin/python -m experiments.gpu.campaign --root /home/yanzhou/cyh/framediff-formal-20261129/full-campaign --gpus 0,1,2,3,4,5,6,7 --workers 2 --steps 2 --trace-components
+
+Do not launch it while the other ConfigFuzz eight-GPU campaign is active.
+The same one-line command can be reused for safe resume. The source directory
+must contain the matching main revision; do not update code in-place midway
+through a frozen campaign.
+
 ## Run
 
 Start at repository root:
@@ -132,8 +177,7 @@ their own acceptance tests.
 The complete offline manifest audits 546 original prepared input directories
 (534 mutation directories + 12 ancestors) across four GPU stacks:
 **2,184 logical training jobs** and **4,368 baseline/perturb stages**.
-Of the jobs, 661 have a current native implementation mapping (189 each
-on PyTorch, DeepSpeed and Accelerate, 94 on Megatron-Core); 1,523
+As of 2026-11-29, 652 have a native implementation mapping and 1,532
 are reported UNSUPPORTED. These are static mappings and NOT counts of
 completed numerical tests. The previously cited 518 valid variants have
 no verifiable selection list in the current repository; all 534 original
