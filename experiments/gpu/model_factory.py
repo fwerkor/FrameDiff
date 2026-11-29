@@ -416,6 +416,55 @@ def _configure_native_rmsnorm(model, p):
     return model
 
 
+def _configure_fused_swiglu(model, p):
+    """Replace actual FFN SwiGLU activation+product with CUDA Triton fusion.
+
+    The source variant's gate/up/down GEMMs remain identical; unlike a config
+    flag, the original two elementwise kernels become one fused CUDA launch.
+    GLM has a packed gate_up projection and needs a separate adapter.
+    """
+    import torch.nn as nn
+    from .fused_swiglu import swiglu
+    if not p["special"]["use_fused_swiglu"]:
+        return model
+
+    class FusedMLP(nn.Module):
+        def __init__(self, original):
+            super().__init__()
+            self.gate_proj = original.gate_proj
+            self.up_proj = original.up_proj
+            self.down_proj = original.down_proj
+        def forward(self, hidden):
+            return self.down_proj(swiglu(
+                self.gate_proj(hidden), self.up_proj(hidden)
+            ))
+
+    class PackedFusedMLP(nn.Module):
+        def __init__(self, original):
+            super().__init__()
+            self.gate_up_proj = original.gate_up_proj
+            self.down_proj = original.down_proj
+        def forward(self, hidden):
+            gate, up = self.gate_up_proj(hidden).chunk(2, dim=-1)
+            return self.down_proj(swiglu(gate, up))
+
+    count = 0
+    for layer in model.model.layers:
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None:
+            raise RuntimeError("fused SwiGLU mutation requires native MLP")
+        if hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj"):
+            layer.mlp = FusedMLP(mlp)
+        elif hasattr(mlp, "gate_up_proj"):
+            layer.mlp = PackedFusedMLP(mlp)
+        else:
+            raise RuntimeError("fused SwiGLU has no native adapter for " + p["model_name"])
+        count += 1
+    if count != p["model"]["num_layers"]:
+        raise RuntimeError("fused SwiGLU failed to reach all decoder blocks")
+    return model
+
+
 def _finish(model, p):
     # Distinct custom Baichuan/Grok architecture bindings already control
     # QKV and general biases, normalization and Q/K RMSNorm at construction.
@@ -425,7 +474,8 @@ def _finish(model, p):
         if p["family"] == "baichuan2":
             model = _configure_gated_mlp(model, p)
         model = _configure_activation_recompute(model, p)
-        return _configure_native_rmsnorm(model, p)
+        model = _configure_native_rmsnorm(model, p)
+        return _configure_fused_swiglu(model, p)
     model = _configure_projection_bias(model, p)
     model = _configure_normalization(model, p)
     if p["family"] not in ("deepseek_v3", "gpt2"):
@@ -435,7 +485,8 @@ def _finish(model, p):
     else:
         model = _configure_gated_mlp(model, p)
     model = _configure_activation_recompute(model, p)
-    return _configure_native_rmsnorm(model, p)
+    model = _configure_native_rmsnorm(model, p)
+    return _configure_fused_swiglu(model, p)
 
 def build_hf_model(p: dict):
     family = p["family"]

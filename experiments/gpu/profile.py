@@ -41,7 +41,7 @@ CONFIG_KEYS = {
     "moe_router_load_balancing_type", "moe_ffn_hidden_size", "moe_layer_freq",
     "n_shared_experts", "kv_lora_rank", "q_lora_rank",
     "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim",
-    "gated_linear_unit",
+    "gated_linear_unit", "use_fused_swiglu",
 }
 OPTIMIZER_KEYS = {"lr", "weight_decay"}
 PRECISION_KEYS = {"bf16", "fp16", "params_dtype", "accumulate_allreduce_grads_in_fp32"}
@@ -72,7 +72,8 @@ def implementation_sha256() -> str:
     for name in ("profile.py", "model_factory.py", "architectures.py",
                  "stage.py", "context_parallel.py", "run.py",
                  "scheduler.py", "manifest.py", "campaign.py",
-                 "reconcile_variants.py", "validate_models.py"):
+                 "reconcile_variants.py", "validate_models.py",
+                 "fused_swiglu.py"):
         digest.update(name.encode("utf-8") + b"\0")
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
@@ -180,6 +181,13 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         # Megatron uses its own TransformerConfig full-layer uniform
         # activation checkpointing and selective activation rematerialization.
         # Both have explicit native runtime implementations in stage.py.
+        if variant in ("mlp_swiglu_fusion_on", "mlp_swiglu_fusion_off"):
+            if variant == "mlp_swiglu_fusion_off":
+                unsupported.append("NO_OP: fused SwiGLU disabled already in baseline CUDA graph")
+            elif framework == "megatron-core":
+                unsupported.append("Megatron fused SwiGLU has no qualified local Triton kernel/spec")
+            elif family not in ("baichuan2", "glm", "llama", "qwen2", "qwen3"):
+                unsupported.append("native SwiGLU fuse not mapped for this GLU/expert implementation")
         if variant == "runtime_use_fused_rmsnorm_on" and (
             framework == "megatron-core" or family == "gpt2"
         ):
@@ -329,6 +337,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             "recompute_activation_function": variant == "runtime_recompute_activation_function_on",
             "recompute_granularity_full": variant == "runtime_recompute_granularity_full",
             "use_native_rmsnorm": variant == "runtime_use_fused_rmsnorm_on",
+            "use_fused_swiglu": bool(c.get("use_fused_swiglu", False)),
             "add_qkv_bias": bool(c.get("add_qkv_bias", c.get("add_bias_linear", False))),
             "moe_router_pre_softmax": bool(c.get("moe_router_pre_softmax", True)),
             "moe_router_load_balancing_type": str(c.get("moe_router_load_balancing_type") or "aux_loss"),
