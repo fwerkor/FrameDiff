@@ -1,0 +1,238 @@
+# FrameDiff: CUDA experimental workflow (four real software stacks)
+
+The historical Ascend PTA/MSA path in `experiments/{operator,component,fullnet}/` is unchanged.
+The CUDA campaign uses:
+
+- `pytorch-native`: PyTorch/CUDA native training and DDP;
+- `deepspeed`: DeepSpeed engine with ZeRO-1 and native `backward/step`;
+- `megatron-core`: native Megatron-Core `GPTModel`, TP, and NCCL;
+- `transformers-accelerate`: Hugging Face model plus native Accelerate `prepare/backward`.
+
+Do not mix the GPU results with Ascend PTA/MSA in numerical claims.
+Model and variant support is **fail-closed**: unsupported native architectures,
+Ascend-only flags, and unavailable distributed paths produce `UNSUPPORTED` in
+`status.json`, not a synthetic PASS. The *smoke* workload is a reduced model
+to verify integration; use `--scale paper` for the model configuration scale
+used in the ICSE artifact.
+
+## Run
+
+Start at repository root:
+
+```bash
+python -m experiments.gpu.run models
+python -m experiments.gpu.run variants --models qwen2
+python -m experiments.gpu.run run --models qwen2 --frameworks all --scale smoke --dry-run
+python -m experiments.gpu.run run --models qwen2 --frameworks pytorch-native --scale smoke --steps 2 --trace-components
+python -m experiments.gpu.run run --models all --frameworks all --all-variants --scale paper --resume
+python -m experiments.gpu.run analyze
+```
+
+The `--max-variants` option is only for qualification. Use `--resume` to skip
+completed stage outputs; different workload scales **must be assigned separate
+output roots**, since a smoke-scale PASS does not qualify a paper-scale run:
+
+```bash
+python -m experiments.gpu.run run --models qwen2 --frameworks all --scale smoke \
+  --output-root /workspace/framediff-smoke/output \
+  --records-root /workspace/framediff-smoke/records
+```
+
+The native runtime requires CUDA, Python and the selected framework dependencies:
+`torch`, `transformers`, `accelerate`, `deepspeed`, `megatron-core`, `PyYAML`.
+Each framework can be qualified independently using `--frameworks` and `--python`.
+For TP=2/4, launchable `megatron-core` stages use real NCCL process groups and
+reserve as many local GPUs as the requested topology. Running a single process
+with a pretend TP setting is prohibited.
+
+## Output contract: identical directory levels to original artifact
+
+```text
+experiments/fullnet/
+├── output/
+│   ├── qwen2/
+│   │   ├── shared_weight.pytorch-native.pth
+│   │   └── ancestor/
+│   │       ├── pytorch-native-baseline/sampled_output.pt
+│   │       ├── pytorch-native-preturb/sampled_output.pt
+│   │       ├── deepspeed-baseline/sampled_output.pt
+│   │       ├── deepspeed-preturb/sampled_output.pt
+│   │       ├── megatron-core-baseline/sampled_output.pt
+│   │       └── transformers-accelerate-baseline/sampled_output.pt
+└── records/
+    ├── qwen2/ancestor/<framework>-<baseline|preturb>/
+    │   ├── config.json
+    │   ├── mutating.json
+    │   ├── mutated_config.yaml
+    │   ├── runtime.log
+    │   ├── status.json
+    │   ├── step.csv
+    │   ├── result.csv
+    │   └── trace_index.json
+    └── analysis/
+        ├── data/summary.json
+        └── summary.md
+```
+
+Original `pta-baseline` / `msa-baseline` and their files are not modified.
+CUDA operator-level RQ1/RQ2 uses the original 47-operator PyTorch registry and
+saves into the same `res/operator_level/{rq1_diff,rq2_meta}/` levels, using
+`pytorch-native` file suffixes:
+
+```bash
+python -m experiments.gpu.operators --iterations 10 --sigmas 1e-7,1e-6,1e-5,1e-4
+```
+
+The original `flash_attention` registry entry is skipped unless a real backend
+is supplied. Other operators execute on CUDA and produce an operator
+`rq2_meta/cuda-operator-metrics.csv` with numerical deltas. Do not mistake
+these PyTorch CUDA low-level results for independent Megatron/DeepSpeed
+operator implementations.
+
+`--trace-components` captures real model modules for each selected native
+framework, under the historical component `res/` structure:
+`res/component_level/rq1_diff/<component>/<model>/<variant>/...` and
+`res/component_level/rq2_meta/<component>/sigma_<eps>/<model>/<variant>/...`.
+Per-stage `component_metrics_step_NNN.csv` stores the corresponding numerical
+differences. It is off unless explicitly requested, because full-length
+output-layer tensors can be extremely large.
+
+## Numerical validity
+
+The same framework and architecture use a fixed random seed and an
+ancestor initialization checkpoint. A shape-changing mutation may not admit
+strict checkpoint loading: its result reports
+`seed-initialized-structure-changed` and MUST NOT be counted as a
+weight-aligned comparison. Each phase emits actual logits-probe tensors
+(or a Megatron loss probe) and training-step metrics; it is NOT equivalent
+to the historical full intermediate-tensor dump. The HF path perturbs
+input embedding activations by `+epsilon`; the Megatron path injects
+the same epsilon at its embedding output hook. These sites are recorded
+per stage, and full cross-framework alignment must not be inferred.
+
+## Current native architecture and runtime coverage
+
+The PyTorch, DeepSpeed and Accelerate paths construct all 12 prepared model families.
+Baichuan2 and Grok-1 now have separate local reduced-configuration implementations
+(ALiBi, NormHead, packed QKV / RoPE, gated MoE respectively). Their official
+checkpoints and all architecture-specific optimizations have not been validated.
+
+Megatron-Core retains a native GPTModel mapping for Qwen2, Llama-family and
+Mixtral; it does not substitute the GPTModel for Baichuan2/Grok1/DeepSeek-V3.
+On two RTX3090s, Megatron TP=2, PP=2, DP=2, Mixtral EP=2, and now
+**Qwen2 CP=2** have passed reduced-model baseline plus perturbed training.
+The CP implementation uses a local differentiable PyTorch SDPA all-gather of
+KV with Megatron double-ended context partitioning and absolute causal
+attention masks, avoiding an unavailable Transformer Engine binary.
+The CP operator has also passed a two-process forward/gradient equality test
+against whole-sequence SDPA. CP=2 is qualified at two-card smoke scale only,
+with TP=PP=EP=1; 4/8-card mixed topology and paper-scale results require
+their own acceptance tests.
+
+The complete offline manifest audits 546 original prepared input directories
+(534 mutation directories + 12 ancestors) across four GPU stacks:
+**2,184 logical training jobs** and **4,368 baseline/perturb stages**.
+Of the jobs, 661 have a current native implementation mapping (189 each
+on PyTorch, DeepSpeed and Accelerate, 94 on Megatron-Core); 1,523
+are reported UNSUPPORTED. These are static mappings and NOT counts of
+completed numerical tests. The ICSE manuscript's 518 valid variants have
+not yet been reconciled with the original 534 prepared mutation directories;
+the manifest does not guess which 16 were excluded.
+Other original variants remain UNSUPPORTED rather than silently ignored.
+
+## Resource-aware GPU campaign scheduler
+
+Use the dedicated Python module experiments.gpu.scheduler, which enforces
+ancestor-before-variant ordering, disjoint physical GPU assignments,
+per-framework Python environments, resume checkpoints, GPU busy checks,
+and historical output/, records/ and res/ directory naming.
+
+The --framework-env argument accepts a JSON mapping from each framework name
+to a Python interpreter and optional PYTHONPATH. Example:
+
+    {
+      "pytorch-native": {"python": "/env/pytorch/bin/python"},
+      "deepspeed": {"python": "/env/deepspeed/bin/python"},
+      "megatron-core": {
+        "python": "/env/megatron/bin/python",
+        "pythonpath": "/path/to/Megatron-LM"
+      },
+      "transformers-accelerate": {"python": "/env/accelerate/bin/python"}
+    }
+
+### Prepare the eight-card manifest without using GPUs
+
+    python -m experiments.gpu.manifest --all-variants --scale paper       --gpus 0,1,2,3,4,5,6,7 --workers 2       --output /workspace/framegpu-paper/preflight/manifest.json       --summary /workspace/framegpu-paper/preflight/summary.md
+
+Then verify scheduling against that frozen manifest without launching jobs:
+
+    python -m experiments.gpu.scheduler       --frozen-manifest /workspace/framegpu-paper/preflight/manifest.json       --dry-run       --output-root /workspace/framegpu-paper/output       --records-root /workspace/framegpu-paper/records
+
+### Start only after the eight A6000s are released for exclusive use
+
+    python -m experiments.gpu.scheduler       --frozen-manifest /workspace/framegpu-paper/preflight/manifest.json       --framework-env /path/to/framework-env.json       --output-root /workspace/framegpu-paper/output       --records-root /workspace/framegpu-paper/records --resume
+
+The scheduler checks nvidia-smi occupancy before allocating GPUs, reserves
+disjoint device subsets for concurrent tasks and refuses unexpected device
+memory use unless --allow-busy was explicitly supplied. Never run this on
+another person's occupied server. The full code/input SHA fingerprint,
+manifest SHA fingerprint and stage runtime environments are preserved.
+
+For a paper-scale campaign, select --scale paper with SEPARATE output and
+records roots. The tool writes campaign_plan.json, scheduler_status.json,
+individual scheduler logs, and the fullnet analysis files under
+records/analysis/. Failure or unsupported status is not evidence of success.
+
+## Evidence and limits
+
+- Qwen2 native four-stack training baselines and perturbations passed on RTX3090.
+- Baichuan2, Grok-1 and the other ten configurations have passed reduced-scale
+  PyTorch/CUDA baseline and perturbation training; Baichuan2/Grok1 additionally
+  passed DeepSpeed and Accelerate baseline/perturbation smoke tests.
+- The Qwen2 prepared paper-scale baseline passed on a single RTX3090.
+- Full 546-variant paper-scale evaluation is NOT completed.
+- Distinct framework graphs, initial weights and operator boundaries must be
+  matched before drawing cross-framework numerical-equivalence conclusions.
+- CP=2 passed Qwen2 2x3090 smoke with pure PyTorch SDPA; paper-scale, CP/TP
+  combinations, specialized Megatron Baichuan/Grok variants and eight-GPU
+  topology need separate qualification.
+- The CUDA operator-level reproduction uses PyTorch's operator registry and
+  must not be counted as four independent operator-level implementations.
+
+
+## Reproducible stage metadata
+
+Every successful stage stores runtime_environment.json in
+records/<model>/<variant>/<framework>-<phase>/, including exact Python,
+torch, CUDA, device, framework package, input-file SHA and code SHA values.
+A stage refuses to execute a profile when the source code or original YAML/JSON
+has changed after its manifest was frozen. Resume does not accept a bare
+status=PASS without the corresponding output and metrics files.
+
+The full results retain historical output/, records/ and res/ levels. The
+CUDA campaign is a distinct experiment and cannot be merged numerically
+with uncalibrated Ascend PTA/MSA observations.
+
+## CPU-only coverage preflight
+
+For early detection of architecture/shape problems before allocating the
+eight A6000 cards, run:
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m experiments.gpu.validate_models \
+  --models all --scale smoke \
+  --output /workspace/framegpu-preflight/model-constructor-report.json
+```
+
+This explicitly constructs and forwards every statically supported
+PyTorch-native model profile on CPU (the same underlying model is used by
+DeepSpeed and Accelerate). It does not substitute for native distributed
+Megatron validation or full numerical CUDA runs. On 2026-11-18,
+**189/189** candidate native model configurations passed the short CPU
+forward/finite-loss preflight. Runtime evidence on unist1:
+`/workspace/FrameDiff-CPU-full-preflight/results.json`.
+
+All GPU stages require real `runtime_environment.json`, `step.csv`,
+`result.csv`, `trace_index.json` and `sampled_output.pt` before
+a PASS or resume can be accepted. The frozen manifest has both
+per-task and manifest-wide SHA-256 checks.

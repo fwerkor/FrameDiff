@@ -1,0 +1,326 @@
+"""Small, independently implemented native CUDA bindings for the historical
+Baichuan2-13B and Grok-1 architecture families.
+
+No pretrained or remote code is loaded. This module implements the
+*reduced-configuration* architecture, not full-scale checkpoint equivalence.
+
+Baichuan2-13B: ALiBi, packed QKV attention, SwiGLU, RMSNorm and NormHead.
+Grok-1: grouped KV heads, rotary attention, GELU-gated top-k MoE, extra RMS
+normalization, and its embedding/output/attention multipliers.
+"""
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class _RMSNorm(nn.Module):
+    def __init__(self, hidden: int, eps: float):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + self.eps)
+        return normalized.to(x.dtype) * self.weight.to(x.dtype)
+
+
+def _norm(kind: str, hidden: int, eps: float) -> nn.Module:
+    if kind == "RMSNorm":
+        return _RMSNorm(hidden, eps)
+    if kind == "LayerNorm":
+        return nn.LayerNorm(hidden, eps=eps)
+    raise ValueError("unsupported normalization: " + kind)
+
+
+def _rotary(q: torch.Tensor, k: torch.Tensor, base: float = 10_000) -> tuple[torch.Tensor, torch.Tensor]:
+    head = q.shape[-1]
+    if head % 2:
+        raise ValueError("rotary head dimension must be even")
+    seq = q.shape[-2]
+    pos = torch.arange(seq, device=q.device, dtype=torch.float32)
+    inv = base ** (-torch.arange(0, head, 2, device=q.device, dtype=torch.float32) / head)
+    angles = torch.outer(pos, inv)
+    cos = angles.cos().to(q.dtype).view(1, 1, seq, head // 2)
+    sin = angles.sin().to(q.dtype).view(1, 1, seq, head // 2)
+    def apply(t):
+        left, right = t.chunk(2, -1)
+        return torch.cat((left * cos - right * sin, right * cos + left * sin), -1)
+    return apply(q), apply(k)
+
+
+class _BaichuanAttention(nn.Module):
+    """Original Baichuan packed QKV with the 13B ALiBi score bias."""
+    def __init__(self, m: dict, *, pos_type: str = "alibi", qk_norm: bool = False, qkv_bias: bool = False):
+        super().__init__()
+        self.hidden_size = int(m["hidden_size"])
+        self.num_heads = int(m["num_attention_heads"])
+        self.head_dim = self.hidden_size // self.num_heads
+        self.num_groups = m["num_query_groups"]
+        if self.num_heads % self.num_groups:
+            raise ValueError("Baichuan head count must be divisible by KV groups")
+        self.position_type = pos_type
+        self.W_pack = nn.Linear(self.hidden_size, self.hidden_size + 2 * self.num_groups * self.head_dim, bias=qkv_bias)
+        self.o_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=m["add_bias_linear"])
+        self.q_norm = _RMSNorm(self.head_dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
+        self.k_norm = _RMSNorm(self.head_dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, seq, hidden = x.shape
+        q, k, v = torch.split(
+            self.W_pack(x),
+            (self.hidden_size, self.num_groups * self.head_dim, self.num_groups * self.head_dim), dim=-1
+        )
+        def head(t, h):
+            return t.reshape(b, seq, h, self.head_dim).transpose(1, 2)
+        q, k, v = head(q, self.num_heads), head(k, self.num_groups), head(v, self.num_groups)
+        q, k = self.q_norm(q), self.k_norm(k)
+        if self.position_type == "rope":
+            q, k = _rotary(q, k)
+            mask = None
+        elif self.position_type == "alibi":
+            position = torch.arange(seq, dtype=torch.float32, device=x.device)
+            distance = (position.view(1, -1) - position.view(-1, 1)).abs()
+            slopes = torch.pow(2., -8 * (torch.arange(self.num_heads, dtype=torch.float32, device=x.device) + 1) / self.num_heads)
+            mask = (-slopes.view(self.num_heads, 1, 1) * distance).to(x.dtype)
+            upper = torch.ones((seq, seq), dtype=torch.bool, device=x.device).triu(1)
+            mask = mask.masked_fill(upper, float("-inf")).unsqueeze(0)
+        else:
+            raise ValueError("unknown Baichuan positional type: " + self.position_type)
+        if self.num_groups != self.num_heads:
+            factor = self.num_heads // self.num_groups
+            k = k.repeat_interleave(factor, dim=1)
+            v = v.repeat_interleave(factor, dim=1)
+        context = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
+        return self.o_proj(context.transpose(1, 2).contiguous().reshape(b, seq, hidden))
+
+
+class _SwiGLU(nn.Module):
+    def __init__(self, m: dict):
+        super().__init__()
+        hidden, ffn = m["hidden_size"], m["ffn_hidden_size"]
+        self.gate_proj = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
+        self.up_proj = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
+        self.down_proj = nn.Linear(ffn, hidden, bias=m["add_bias_linear"])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _BaichuanLayer(nn.Module):
+    def __init__(self, m: dict, *, pos_type: str, qk_norm: bool, qkv_bias: bool):
+        super().__init__()
+        hidden, eps = m["hidden_size"], m["layernorm_epsilon"]
+        self.input_layernorm = _norm(m["normalization"], hidden, eps)
+        self.post_attention_layernorm = _norm(m["normalization"], hidden, eps)
+        self.self_attn = _BaichuanAttention(m, pos_type=pos_type, qk_norm=qk_norm, qkv_bias=qkv_bias)
+        self.mlp = _SwiGLU(m)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x))
+        return x + self.mlp(self.post_attention_layernorm(x))
+
+
+class _NormHead(nn.Module):
+    """Baichuan2 NormHead normalizes output rows at every training forward."""
+    def __init__(self, hidden: int, vocab: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(vocab, hidden))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, F.normalize(self.weight, dim=-1).to(dtype=x.dtype))
+
+
+class _GrokAttention(nn.Module):
+    def __init__(self, m: dict, *, output_multiplier: float, qk_norm: bool = False, qkv_bias: bool = False):
+        super().__init__()
+        hidden = m["hidden_size"]
+        self.heads = m["num_attention_heads"]
+        self.groups = m["num_query_groups"]
+        self.dim = hidden // self.heads
+        self.query = nn.Linear(hidden, self.heads * self.dim, bias=qkv_bias)
+        self.key = nn.Linear(hidden, self.groups * self.dim, bias=qkv_bias)
+        self.value = nn.Linear(hidden, self.groups * self.dim, bias=qkv_bias)
+        self.linear = nn.Linear(hidden, hidden, bias=m["add_bias_linear"])
+        self.output_multiplier = output_multiplier
+        self.q_norm = _RMSNorm(self.dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
+        self.k_norm = _RMSNorm(self.dim, m["layernorm_epsilon"]) if qk_norm else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, seq, hidden = x.shape
+        def head(t, nh):
+            return t.view(b, seq, nh, self.dim).transpose(1, 2).contiguous()
+        q = self.q_norm(head(self.query(x), self.heads))
+        k = self.k_norm(head(self.key(x), self.groups))
+        v = head(self.value(x), self.groups)
+        q, k = _rotary(q, k)
+        if self.groups != self.heads:
+            factor = self.heads // self.groups
+            k = k.repeat_interleave(factor, dim=1)
+            v = v.repeat_interleave(factor, dim=1)
+        context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        context = context.transpose(1, 2).contiguous().view(b, seq, hidden)
+        return self.linear(context) * self.output_multiplier
+
+
+class _GELUGatedFFN(nn.Module):
+    def __init__(self, m: dict, ffn_override: int = 0):
+        super().__init__()
+        hidden, ffn = m["hidden_size"], ffn_override or m["ffn_hidden_size"]
+        self.linear = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
+        self.linear_v = nn.Linear(hidden, ffn, bias=m["add_bias_linear"])
+        self.linear_1 = nn.Linear(ffn, hidden, bias=m["add_bias_linear"])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear_1(F.gelu(self.linear(x)) * self.linear_v(x))
+
+
+class _GrokMoE(nn.Module):
+    def __init__(self, m: dict, moe: dict, *, pre_softmax: bool, aux_coeff: float, balancing_type: str):
+        super().__init__()
+        self.expert_count = moe["num_experts"]
+        self.topk = moe["topk"]
+        self.pre_softmax = pre_softmax
+        self.aux_coeff = aux_coeff
+        self.balancing_type = balancing_type
+        self.last_aux_loss = None
+        self.router = nn.Linear(m["hidden_size"], self.expert_count, bias=False)
+        self.experts = nn.ModuleList([_GELUGatedFFN(m, moe["moe_intermediate_size"]) for _ in range(self.expert_count)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        shape = x.shape
+        flat = x.reshape(-1, shape[-1])
+        logits = self.router(flat).float()
+        gates = F.softmax(logits, dim=-1)
+        scores, indices = (gates if self.pre_softmax else logits).topk(self.topk, dim=-1)
+        if not self.pre_softmax:
+            scores = F.softmax(scores, dim=-1)
+        if self.balancing_type == "aux_loss" and self.aux_coeff:
+            # Switch-style load balancing. Unlike the original inference-only
+            # xAI release this explicitly exercises the training aux-loss knob.
+            frequency = F.one_hot(indices, self.expert_count).float().mean(dim=(0, 1))
+            self.last_aux_loss = self.aux_coeff * self.expert_count * (frequency * gates.mean(0)).sum()
+        else:
+            self.last_aux_loss = None
+        # Selected routing probabilities are not post-top-k renormalized in the
+        # standard Grok path. The off variant uses post-selection softmax.
+        output = torch.zeros_like(flat)
+        for expert_id, expert in enumerate(self.experts):
+            row, slot = (indices == expert_id).nonzero(as_tuple=True)
+            if row.numel() == 0:
+                continue
+            out = expert(flat.index_select(0, row))
+            weight = scores[row, slot].to(out.dtype).unsqueeze(-1)
+            output.index_add_(0, row, out * weight)
+        return output.view(shape)
+
+
+class _GrokLayer(nn.Module):
+    def __init__(self, m: dict, moe: dict, output_multiplier: float, qk_norm: bool, qkv_bias: bool, *, pre_softmax: bool, aux_coeff: float, balancing_type: str):
+        super().__init__()
+        hidden, eps = m["hidden_size"], m["layernorm_epsilon"]
+        self.input_layernorm = _norm(m["normalization"], hidden, eps)
+        self.post_attention_layernorm = _norm(m["normalization"], hidden, eps)
+        self.attention_output_norm = _norm(m["normalization"], hidden, eps)
+        self.moe_output_norm = _norm(m["normalization"], hidden, eps)
+        self.self_attn = _GrokAttention(m, output_multiplier=output_multiplier, qk_norm=qk_norm, qkv_bias=qkv_bias)
+        self.block_sparse_moe = _GrokMoE(
+            m, moe, pre_softmax=pre_softmax, aux_coeff=aux_coeff, balancing_type=balancing_type
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attention_output_norm(self.self_attn(self.input_layernorm(x)))
+        return x + self.moe_output_norm(self.block_sparse_moe(self.post_attention_layernorm(x)))
+
+
+class _Backbone(nn.Module):
+    def __init__(self, m: dict, *, kind: str, moe: dict | None,
+                 pos_type: str, qk_norm: bool, qkv_bias: bool, output_multiplier: float,
+                 pre_softmax: bool, aux_coeff: float, balancing_type: str):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(m["vocab_size"], m["hidden_size"])
+        if kind == "baichuan2":
+            self.layers = nn.ModuleList([
+                _BaichuanLayer(m, pos_type=pos_type, qk_norm=qk_norm, qkv_bias=qkv_bias) for _ in range(m["num_layers"])
+            ])
+        else:
+            if moe is None or moe["num_experts"] < 2 or not 1 <= moe["topk"] <= moe["num_experts"]:
+                raise ValueError("Grok-1 requires valid top-k expert routing")
+            self.layers = nn.ModuleList([
+                _GrokLayer(
+                    m, moe, output_multiplier=output_multiplier, qk_norm=qk_norm, qkv_bias=qkv_bias,
+                    pre_softmax=pre_softmax, aux_coeff=aux_coeff, balancing_type=balancing_type
+                )
+                for _ in range(m["num_layers"])
+            ])
+        self.norm = _norm(m["normalization"], m["hidden_size"], m["layernorm_epsilon"])
+        self.gradient_checkpointing = False
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            if self.gradient_checkpointing and self.training:
+                hidden = torch.utils.checkpoint.checkpoint(layer, hidden, use_reentrant=False)
+            else:
+                hidden = layer(hidden)
+        return self.norm(hidden)
+
+
+class NativeCausalLM(nn.Module):
+    """CausalLM API matching the four-stack experimental runner."""
+    def __init__(self, p: dict):
+        super().__init__()
+        kind = p["family"]
+        if kind not in ("baichuan2", "grok1"):
+            raise ValueError("not a custom architecture: " + kind)
+        m = p["model"]
+        special = p.get("special", {})
+        self.config = SimpleNamespace(model_type=kind, use_cache=False)
+        self.embedding_multiplier = float(special.get("embedding_multiplier_scale", 1))
+        self.output_multiplier = float(special.get("output_multiplier_scale", 1))
+        self.model = _Backbone(
+            m, kind=kind, moe=p["moe"] if kind == "grok1" else None,
+            pos_type=str(special.get("position_embedding_type", "alibi" if kind == "baichuan2" else "rope")),
+            qk_norm=bool(special.get("qk_layernorm", False)),
+            qkv_bias=bool(special.get("add_qkv_bias", False)),
+            output_multiplier=float(special.get("attn_output_multiplier", 1)),
+            pre_softmax=bool(special.get("moe_router_pre_softmax", True)),
+            aux_coeff=float(special.get("moe_aux_loss_coeff", 0.0)),
+            balancing_type=str(special.get("moe_router_load_balancing_type", "aux_loss")),
+        )
+        self.lm_head = _NormHead(m["hidden_size"], m["vocab_size"]) if kind == "baichuan2" else nn.Linear(
+            m["hidden_size"], m["vocab_size"], bias=False
+        )
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def gradient_checkpointing_enable(self):
+        self.model.gradient_checkpointing = True
+
+    def forward(self, input_ids=None, inputs_embeds=None, labels=None, use_cache=False, **kwargs):
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("supply exactly one of input_ids and inputs_embeds")
+        hidden = self.model.embed_tokens(input_ids) if input_ids is not None else inputs_embeds
+        hidden = self.model(hidden * self.embedding_multiplier)
+        logits = self.lm_head(hidden) * self.output_multiplier
+        if labels is None:
+            loss = None
+        else:
+            loss = F.cross_entropy(
+                logits[..., :-1, :].contiguous().float().reshape(-1, logits.shape[-1]),
+                labels[..., 1:].contiguous().reshape(-1),
+            )
+            if self.config.model_type == "grok1":
+                for layer in self.model.layers:
+                    aux = layer.block_sparse_moe.last_aux_loss
+                    if aux is not None:
+                        loss = loss + aux
+        return SimpleNamespace(loss=loss, logits=logits)

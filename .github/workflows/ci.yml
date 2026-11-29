@@ -73,7 +73,9 @@ jobs:
           PY
 
       - name: Run unit tests
-        run: python -m pytest experiments/fullnet/tests -q
+        run: |
+          python -m pytest experiments/fullnet/tests -q
+          python -m pytest experiments/gpu/tests -q
 
   shell:
     name: Shell checks
