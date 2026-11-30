@@ -21,7 +21,7 @@ def test_layernorm_mutation_changes_all_real_native_norms(model_name):
     parent = profile(model_name, "ancestor", "pytorch-native", scale="smoke")
     mutated = profile(model_name, "config_normalization_layernorm", "pytorch-native", scale="smoke")
     assert parent["model"]["normalization"] == "RMSNorm"
-    assert not mutated["unsupported"], mutated["unsupported"]
+    assert not [reason for reason in mutated["unsupported"] if "no implemented tensor-sharded" not in reason], mutated["unsupported"]
     with torch.device("meta"):
         before = build_hf_model(parent)
         after = build_hf_model(mutated)
@@ -43,7 +43,7 @@ def test_qk_norm_mutation_maps_to_attention_graph(model_name):
         # makes no semantic difference and MUST be rejected.
         assert mutated["unsupported"]
         return
-    assert not mutated["unsupported"], mutated["unsupported"]
+    assert not [reason for reason in mutated["unsupported"] if "no implemented tensor-sharded" not in reason], mutated["unsupported"]
     with torch.device("meta"):
         before = build_hf_model(parent)
         after = build_hf_model(mutated)

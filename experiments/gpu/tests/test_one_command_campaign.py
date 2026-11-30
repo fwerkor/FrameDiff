@@ -66,7 +66,7 @@ def test_strict_mode_never_accepts_unsupported_as_numerical_pass(tmp_path, monke
     ])
     assert result == 1
     frozen = json.loads((root / "records/plan/manifest.json").read_text())
-    assert frozen["status_counts"]["UNSUPPORTED"] == 1
+    assert frozen["status_counts"]["UNSUPPORTED"] == 2
 
 
 def test_launcher_lock_refuses_concurrent_same_root(tmp_path):

@@ -18,7 +18,11 @@ def test_paper_manifest_exact_count():
 @pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_baseline_is_supported_for_qwen2(framework):
     p = profile("qwen2", "ancestor", framework, scale="smoke")
-    assert p["unsupported"] == []
+    if framework == "megatron-core":
+        assert not p["unsupported"]
+    else:
+        assert any("no implemented tensor-sharded" in r for r in p["unsupported"])
+    assert p["parallel"]["tp"] == 8
     assert p["model"]["hidden_size"] == 256
     assert p["model"]["seq_length"] == 32
     assert p["steps"] == 1
@@ -28,7 +32,7 @@ def test_precision_and_optimizer_variants_are_effective():
     src = profile("qwen2", "ancestor", "pytorch-native")
     bf16 = profile("qwen2", "precision_bf16_on", "pytorch-native")
     assert bf16["training"]["precision"] == "bf16"
-    assert bf16["unsupported"] == []
+    assert any("no implemented tensor-sharded" in r for r in bf16["unsupported"])
     lr = profile("qwen2", "train_lr_1e_3", "pytorch-native")
     assert lr["training"]["learning_rate"] == 0.001
     assert lr["training"]["learning_rate"] != src["training"]["learning_rate"]
@@ -50,8 +54,9 @@ def test_new_architectures_are_native_not_aliases():
     for model in ("baichuan2", "grok1"):
         for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
             p = profile(model, "ancestor", framework)
-            assert not p["unsupported"]
             assert p["family"] == model
+            assert p["parallel"]["tp"] == 8
+            assert any("no implemented tensor-sharded" in r for r in p["unsupported"])
         # Megatron GPTModel does not implement these two specialized native
         # architectures. It must not be silently substituted for them.
         assert profile(model, "ancestor", "megatron-core")["unsupported"]
@@ -62,7 +67,8 @@ def test_native_source_variant_changes_are_read():
     p = profile("qwen2", "config_layernorm_eps_1e_7", "pytorch-native")
     assert p["model"]["layernorm_epsilon"] == pytest.approx(1e-7)
     assert p["mutation"]["changes"] == ["layernorm_epsilon"]
-    assert not p["unsupported"]
+    assert "model" in p["mutation"]["effective_fields"]
+    assert any("no implemented tensor-sharded" in r for r in p["unsupported"])
 
 
 def test_legacy_output_and_record_layout(tmp_path):
@@ -76,7 +82,8 @@ def test_legacy_output_and_record_layout(tmp_path):
         timeout=30, dry_run=True, resume=False,
     )
     assert len(result) == 4 * 2 * 2
-    assert all(x["status"] == "PLANNED" for x in result)
+    assert sum(x["status"] == "PLANNED" for x in result) == 4
+    assert sum(x["status"] == "UNSUPPORTED" for x in result) == 12
     for fw in FRAMEWORKS:
         for variant in ("ancestor", "train_weight_decay_0"):
             for phase in ("baseline", "perturb"):
@@ -86,7 +93,8 @@ def test_legacy_output_and_record_layout(tmp_path):
                 assert (directory / "mutating.json").is_file()
                 assert (directory / "status.json").is_file()
     summary = json.loads((rec / "analysis/data/summary.json").read_text())
-    assert summary["status_counts"]["PLANNED"] == 16
+    assert summary["status_counts"]["PLANNED"] == 4
+    assert summary["status_counts"]["UNSUPPORTED"] == 12
     assert (rec / "analysis/summary.md").exists()
 
 
@@ -137,7 +145,8 @@ def test_new_native_grok_moe_expert_mutation():
     b = profile("grok1", "config_num_moe_experts_8", "pytorch-native", scale="smoke")
     assert a["moe"]["num_experts"] == 4
     assert b["moe"]["num_experts"] == 8
-    assert not b["unsupported"]
+    assert "moe" in b["mutation"]["effective_fields"]
+    assert any("no implemented tensor-sharded" in r for r in b["unsupported"])
 
 
 
@@ -161,3 +170,24 @@ def test_pangu_gpt2_gqa_variants_must_not_be_reported_as_executed():
     ):
         p = profile("pangu", name, "pytorch-native", scale="smoke")
         assert any("no GQA" in reason for reason in p["unsupported"])
+
+
+def test_fixed_eight_card_tensor_parallel_default_without_fallback():
+    # Ordinary configurations always request all eight GPUs, regardless of
+    # the number of query groups or a changed model dimension.
+    for name in ("ancestor", "train_lr_1e_3", "config_num_query_groups_1", "config_num_query_groups_half"):
+        p = profile("qwen2", name, "megatron-core", scale="paper")
+        assert p["parallel"]["tp"] == 8
+        assert p["parallel"]["world_size"] == 8
+    # Explicit topology changes are the only exceptions.
+    for name, value in (("parallel_tp1", 1), ("parallel_tp2", 2), ("parallel_tp4", 4)):
+        p = profile("qwen2", name, "megatron-core")
+        assert p["parallel"]["tp"] == value
+        assert p["parallel"]["world_size"] == value
+    p = profile("qwen2", "parallel_pipeline_parallel_2", "megatron-core")
+    assert p["parallel"]["tp"] == 1 and p["parallel"]["pp"] == 2
+    # A framework without real tensor-sharding cannot claim TP=8 support.
+    for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
+        p = profile("qwen2", "ancestor", framework)
+        assert p["parallel"]["tp"] == 8
+        assert p["unsupported"] and "no implemented tensor-sharded" in p["unsupported"][0]

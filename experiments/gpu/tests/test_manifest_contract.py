@@ -39,7 +39,7 @@ def test_frozen_manifest_has_no_started_experiments():
 
 def test_frozen_manifest_rejects_manually_changed_input():
     manifest = subset()
-    manifest["jobs"][0]["topology"]["world_size"] = 8
+    manifest["jobs"][0]["topology"]["world_size"] = 7
     with pytest.raises(ValueError, match="modified"):
         verify_manifest(manifest)
 
@@ -64,8 +64,8 @@ def test_noop_mutation_does_not_claim_native_effect():
     p = profile("qwen2", "attention_qkv_bias_off", "pytorch-native")
     assert any(x.startswith("NO_OP:") for x in p["unsupported"])
     q = profile("qwen2", "attention_qkv_bias_on", "pytorch-native")
-    assert not q["unsupported"]
     assert "special" in q["mutation"]["effective_fields"]
+    assert any("no implemented tensor-sharded" in r for r in q["unsupported"])
 
 
 def test_legacy_result_guard_rejects_changed_verified_configuration(tmp_path):

@@ -15,6 +15,14 @@ Ascend-only flags, and unavailable distributed paths produce `UNSUPPORTED` in
 to verify integration; use `--scale paper` for the model configuration scale
 used in the ICSE artifact.
 
+**TP policy:** In this dedicated eight-GPU experiment, ordinary model
+configurations always request TP=8; only explicit parallelism mutations
+change the topology. No dimension-based TP fallback is allowed. Megatron-Core
+implements real tensor sharding. PyTorch, DeepSpeed and Accelerate lack a
+native TP=8 path today and are explicitly UNSUPPORTED, never counted as TP8
+PASS. A TP=8 stage reserves all eight GPUs, so only one such stage runs
+concurrently even though the worker ceiling is eight.
+
 By default the eight-card campaign schedules **up to 8 concurrent jobs**
 (--workers 8). Workers are a concurrency ceiling, not a forced allocation:
 the scheduler reserves the true TP/PP/EP/CP/DP GPU count for every job and

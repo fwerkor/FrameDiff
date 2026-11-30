@@ -12,7 +12,7 @@ from experiments.gpu.model_factory import build_hf_model
 @pytest.mark.parametrize("family", ("qwen2", "qwen3", "codellama", "llama2", "mixtral", "yi"))
 def test_real_native_rope_attention_mapping(family):
     p=profile(family,"runtime_use_fused_rotary_pos_emb_on","pytorch-native",scale="smoke")
-    assert not p["unsupported"],p["unsupported"]
+    assert not [reason for reason in p["unsupported"] if "no implemented tensor-sharded" not in reason],p["unsupported"]
     with torch.device("meta"):
         net=build_hf_model(p)
     assert all(net.model.layers[i].self_attn.forward.__name__=="_with_fused_rotary"
@@ -82,7 +82,7 @@ def test_custom_grok_fused_rope_matches_native_split_half_attention():
     base=profile("grok1","ancestor","pytorch-native",scale="smoke")
     mutant=profile("grok1","runtime_use_fused_rotary_pos_emb_on",
                    "pytorch-native",scale="smoke")
-    assert not mutant["unsupported"]
+    assert not [reason for reason in mutant["unsupported"] if "no implemented tensor-sharded" not in reason]
     torch.manual_seed(43); a=build_hf_model(base)
     torch.manual_seed(43); b=build_hf_model(mutant)
     assert b.model.layers[0].self_attn.use_fused_rotary is True

@@ -11,7 +11,7 @@ from experiments.gpu.profile import profile,FRAMEWORKS
 def test_native_shared_moe_adds_real_trainable_dense_experts(model):
     base=profile(model,"ancestor","pytorch-native",scale="smoke")
     delta=profile(model,"config_n_shared_experts_2","pytorch-native",scale="smoke")
-    assert not delta["unsupported"],delta["unsupported"]
+    assert not [reason for reason in delta["unsupported"] if "no implemented tensor-sharded" not in reason],delta["unsupported"]
     assert base["moe"]["n_shared_experts"] == 0
     assert delta["moe"]["n_shared_experts"] == 2
     with torch.device("meta"):
@@ -43,6 +43,6 @@ def test_shared_moe_trainable_parameters_receive_real_cpu_gradients(model):
 
 def test_megatron_mixtral_shared_experts_is_real_native_moe_config():
     p=profile("mixtral","config_n_shared_experts_2","megatron-core",scale="smoke")
-    assert not p["unsupported"]
+    assert not [reason for reason in p["unsupported"] if "no implemented tensor-sharded" not in reason]
     assert p["moe"]["n_shared_experts"] == 2
     assert p["moe"]["moe_intermediate_size"] > 0

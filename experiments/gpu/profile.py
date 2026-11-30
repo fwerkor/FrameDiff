@@ -141,6 +141,18 @@ def _changed_config_fields(model: str, ancestor: dict, current: dict) -> set[str
         fields.update(k for k in before.keys() | after.keys() if before.get(k) != after.get(k) and k != "config")
     return fields
 
+def _experimental_tp(launcher: dict) -> int:
+    """The eight-GPU experiment uses TP=8 unless parallelism is mutated."""
+    if "TARGET_TENSOR_PARALLEL_SIZE" in launcher:
+        return int(launcher["TARGET_TENSOR_PARALLEL_SIZE"])
+    if any(key in launcher for key in (
+        "TARGET_PIPELINE_PARALLEL_SIZE", "TARGET_EXPERT_PARALLEL_SIZE",
+        "TARGET_CONTEXT_PARALLEL_SIZE",
+    )):
+        return 1
+    return 8
+
+
 def profile(model: str, variant: str, framework: str, *, scale: str = "paper", steps: int = 1, seed: int = 43, perturb_eps: float = 1e-5) -> dict:
     if framework not in FRAMEWORKS:
         raise ValueError("unknown framework: " + framework)
@@ -212,8 +224,6 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 unsupported.append("native Megatron GPT path not qualified for this family")
         if variant == "parallel_expert_parallel_2" and not _optional_int(c.get("num_moe_experts") or features.get("num_experts")):
             unsupported.append("expert parallelism requires a native MoE model")
-        if variant == "parallel_tp1" and int(c.get("tensor_model_parallel_size", 1)) == 1:
-            unsupported.append("requested TP=1 equals ancestor topology (no effective mutation)")
         if "qk_layernorm" in changes and family == "gpt2" and framework != "megatron-core":
             unsupported.append("Q/K per-head RMSNorm is not mapped for fused GPT2 projections")
         if "normalization" in changes and family == "gpt2":
@@ -297,12 +307,21 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     if variant == "precision_fp16_on":
         precision = "fp16"
     topo = _mapping(_mapping(mutation.get("runtime_overrides")).get("launcher"))
-    tp = int(topo.get("TARGET_TENSOR_PARALLEL_SIZE", 1))
+    tp = _experimental_tp(topo)
     pp = int(topo.get("TARGET_PIPELINE_PARALLEL_SIZE", 1))
     ep = int(topo.get("TARGET_EXPERT_PARALLEL_SIZE", 1))
     cp = int(topo.get("TARGET_CONTEXT_PARALLEL_SIZE", 1))
     dp = 2 if variant == "parallel_data_parallel_2" else 1
     world_size = tp * pp * cp * ep * dp
+    if tp > 1 and framework != "megatron-core":
+        unsupported.append(
+            "Ascend parity requires actual TP=%d; %s has no implemented "
+            "tensor-sharded training path (DDP is not TP)" % (tp, framework)
+        )
+    if tp > 1 and any(int(c[k]) % tp for k in (
+        "num_attention_heads", "num_query_groups", "hidden_size", "ffn_hidden_size"
+    ) if c.get(k) is not None):
+        unsupported.append("native model dimensions do not divide tensor parallel degree %d" % tp)
     # A dense GPT has no MoE router. Keep the native Megatron default
     # top-k=2 even when num_experts=0; top-k=1 triggers unrelated validation.
     experts = _optional_int(c.get("num_moe_experts") or features.get("num_experts"))
@@ -366,7 +385,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         "parallel": {"tp": tp, "pp": pp, "ep": ep, "cp": cp, "dp": dp, "world_size": world_size},
         "unsupported": unsupported,
     }
-    if variant != "ancestor" and not result["unsupported"]:
+    if variant != "ancestor":
         ancestor = profile(
             model, "ancestor", framework, scale=scale, steps=steps,
             seed=seed, perturb_eps=perturb_eps,
