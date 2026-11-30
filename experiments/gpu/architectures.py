@@ -18,6 +18,25 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+class _ModelOutput(dict):
+    """Mapping that also supports attribute access.
+
+    DeepSpeed ZeRO-3 places its activation hooks by walking the module outputs
+    with ``apply_to_tensors``, which understands dict-like containers but not a
+    plain ``SimpleNamespace``. Callers and tests expect ``out.loss`` / ``out.logits``,
+    so this subclass satisfies both.
+    """
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
+
+    def __setattr__(self, name, value):
+        self[name] = value
+
+
 class _RMSNorm(nn.Module):
     def __init__(self, hidden: int, eps: float):
         super().__init__()
@@ -260,12 +279,24 @@ class _GrokMoE(nn.Module):
             self.last_aux_loss = self.aux_coeff * self.expert_count * (frequency * gates.mean(0)).sum()
         else:
             self.last_aux_loss = None
+        # Report the balancing term to the owning model while its graph is live.
+        collector = getattr(self, "_aux_collector", None)
+        if collector is not None and self.last_aux_loss is not None:
+            collector.append(self.last_aux_loss)
         # Selected routing probabilities are not post-top-k renormalized in the
         # standard Grok path. The off variant uses post-selection softmax.
         output = torch.zeros_like(flat)
         for expert_id, expert in enumerate(self.experts):
             row, slot = (indices == expert_id).nonzero(as_tuple=True)
             if row.numel() == 0:
+                # Every rank must still execute this expert's forward. Under
+                # ZeRO-3 (and FSDP) the expert's parameters are all-gathered
+                # inside that forward, so skipping it on ranks where this
+                # expert got no token would desynchronise the collective and
+                # deadlock the whole group. Run it on a zero-length selection,
+                # which is a no-op numerically but keeps the gather matched.
+                out = expert(flat[:0])
+                output.index_add_(0, row, out * 0.0)
                 continue
             out = expert(flat.index_select(0, row))
             weight = scores[row, slot].to(out.dtype).unsqueeze(-1)
@@ -447,6 +478,21 @@ class NativeCausalLM(nn.Module):
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("supply exactly one of input_ids and inputs_embeds")
         hidden = self.model.embed_tokens(input_ids) if input_ids is not None else inputs_embeds
+        # Reset the per-forward aux-loss collection. Each MoE block appends here
+        # while the graph is still live, so the balancing term is part of the
+        # same autograd graph as the language-model loss rather than being read
+        # back off module attributes afterwards. Reading it afterwards gave every
+        # routed expert two gradient paths, which DDP rejects as "mark a variable
+        # ready only once".
+        self._aux_losses = []
+        # Point every MoE block at this forward's collection list so the
+        # balancing term joins the live graph instead of being read off module
+        # attributes after the fact.
+        for layer in self.model.layers:
+            for holder in (getattr(layer, "block_sparse_moe", None),
+                           getattr(layer, "mlp", None)):
+                if holder is not None and hasattr(holder, "expert_count"):
+                    holder._aux_collector = self._aux_losses
         hidden = self.model(hidden * self.embedding_multiplier)
         logits = self.lm_head(hidden) * self.output_multiplier
         if labels is None:
@@ -456,11 +502,13 @@ class NativeCausalLM(nn.Module):
                 logits[..., :-1, :].contiguous().float().reshape(-1, logits.shape[-1]),
                 labels[..., 1:].contiguous().reshape(-1),
             )
-            if self.config.model_type in ("grok1", "deepseek_gpt_moe_nonmla"):
-                for layer in self.model.layers:
-                    module = (layer.block_sparse_moe if self.config.model_type == "grok1"
-                              else layer.mlp)
-                    aux = getattr(module, "last_aux_loss", None)
-                    if aux is not None:
-                        loss = loss + aux
-        return SimpleNamespace(loss=loss, logits=logits)
+            for aux in self._aux_losses:
+                if aux is not None:
+                    loss = loss + aux
+        self._aux_losses = []
+        # Both access styles are needed: callers and tests use ``out.loss``,
+        # while DeepSpeed ZeRO-3 only discovers hook tensors inside a container
+        # it recognises (a SimpleNamespace is invisible to it, which made a
+        # multi-rank run deadlock). This Mapping exposes attribute access and is
+        # walked correctly by apply_to_tensors.
+        return _ModelOutput(loss=loss, logits=logits)

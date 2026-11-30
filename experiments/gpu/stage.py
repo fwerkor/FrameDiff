@@ -344,32 +344,49 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     else:
         from .model_factory import build_hf_model
         model = build_hf_model(p)
+        # Move to the device before any sharded state is materialised: ZeRO-3's
+        # consolidated gather runs collectives over GPU parameters and blocks
+        # forever if the module is still on CPU.
+        model = model.to(device)
     model.train()
     initial_state_alignment = "seed-identical"
 
     def _materialize_state() -> dict:
         """Collect a full, non-sharded state dict regardless of the topology.
 
-        Under FSDP/DTensor/Megatron sharding a plain ``state_dict()`` returns
-        this rank's *local* shard. Writing that out and loading it elsewhere
-        would silently install one rank's slice as if it were the whole model,
-        so materialise the full tensors first.
+        Under FSDP/DTensor/Megatron/ZeRO-3 sharding a plain ``state_dict()``
+        returns this rank's *local* shard - or, for ZeRO-3, blocks forever
+        because the gather is collective. Writing a local shard out would
+        silently install one rank's slice as if it were the whole model, so
+        each sharded backend needs its own gather API here.
         """
         from torch.distributed.tensor import DTensor
         try:
             from torch.distributed.fsdp import FullyShardedDataParallel as _FSDP
         except Exception:  # pragma: no cover - older/newer torch layouts
             _FSDP = None
+        if framework == "deepspeed" and hasattr(model, "zero_optimization_stage"):
+            # ZeRO-3 parameters are partitioned; the consolidated state must be
+            # requested through DeepSpeed, which runs the required collectives
+            # on every rank. ``state_dict()`` blocks forever under ZeRO-3.
+            if model.zero_optimization_stage() >= 3:
+                return {
+                    key: value.detach().cpu().clone() if torch.is_tensor(value) else value
+                    for key, value in model._zero3_consolidated_16bit_state_dict().items()
+                }
+            inner = getattr(model, "module", model)
+            return {key: (value.detach().cpu().clone() if torch.is_tensor(value) else value)
+                    for key, value in inner.state_dict().items()}
         target = model
         # Megatron wraps the model; its state lives on .module.
         if hasattr(target, "module") and not hasattr(target, "config"):
             target = target.module
-        raw = target.state_dict()
         if _FSDP is not None and isinstance(target, _FSDP):
             from torch.distributed.fsdp import StateDictType, FullStateDictConfig
             cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
             with _FSDP.state_dict_type(target, StateDictType.FULL_STATE_DICT, cfg):
                 return target.state_dict()
+        raw = target.state_dict()
         out = {}
         for key, value in raw.items():
             if isinstance(value, DTensor):
@@ -383,46 +400,97 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     def _load_state(state: dict) -> bool:
         """Load a full state dict back into a possibly-sharded model."""
         from torch.distributed.tensor import DTensor
+        if framework == "deepspeed" and hasattr(model, "zero_optimization_stage"):
+            # Load through the engine so ZeRO-3 re-partitions the full tensors;
+            # touching module parameters directly would bypass its partitioning.
+            try:
+                if model.zero_optimization_stage() >= 3:
+                    model.load_state_dict(state, strict=True)
+                else:
+                    getattr(model, "module", model).load_state_dict(state, strict=True)
+                return True
+            except (RuntimeError, KeyError):
+                return False
         target = model
         if hasattr(target, "module") and not hasattr(target, "config"):
             target = target.module
-        current = target.state_dict()
-        # A sharded model cannot accept full tensors directly; copy the local
-        # shard out of each full tensor instead.
+        # A sharded model cannot accept full tensors directly, and its
+        # ``state_dict()`` keys do not line up with the parameter names used by
+        # the full checkpoint. Read the DTensor parameters directly instead.
+        current = dict(target.named_parameters())
         if any(isinstance(v, DTensor) for v in current.values()):
+            from torch.distributed.tensor import Shard, Replicate
             with torch.no_grad():
+                copied = 0
                 for key, tensor in current.items():
                     full = state.get(key)
                     if full is None:
-                        return False
-                    if isinstance(tensor, DTensor):
-                        local = tensor.to_local()
-                        shard = DTensor.from_local(
-                            local, device_mesh=tensor.device_mesh,
-                            placements=tensor.placements,
-                        )
-                        local.copy_(shard.from_full_tensor(full.to(local.device)).to_local())
-                    else:
+                        # Buffers and framework-internal tensors are absent from
+                        # the shared checkpoint; skip rather than aborting the
+                        # whole load.
+                        continue
+                    copied += 1
+                    if not isinstance(tensor, DTensor):
                         tensor.copy_(full.to(tensor.device))
-            return True
+                        continue
+                    local = tensor.to_local()
+                    placement = tensor.placements[0]
+                    if isinstance(placement, Replicate):
+                        local.copy_(full.to(local.device, local.dtype))
+                    elif isinstance(placement, Shard):
+                        # Take this rank's slice of the full tensor. Slicing
+                        # locally avoids a collective, which is what made the
+                        # previous from_full_tensor call hang. The relevant index
+                        # is the rank's position on the *tensor-parallel* axis;
+                        # get_local_rank() reports the data-parallel coordinate of
+                        # a multi-dimensional mesh and would pick the wrong slice.
+                        dim = placement.dim
+                        mesh = tensor.device_mesh
+                        names = getattr(mesh, "mesh_dim_names", None) or ()
+                        if "tp" in names:
+                            rank_in_group = int(mesh.get_local_rank(mesh_dim=names.index("tp")))
+                        else:
+                            rank_in_group = int(mesh.get_local_rank())
+                        size = mesh.size()
+                        chunk = full.shape[dim] // size
+                        index = [slice(None)] * full.dim()
+                        index[dim] = slice(rank_in_group * chunk, (rank_in_group + 1) * chunk)
+                        local.copy_(full[tuple(index)].to(local.device, local.dtype))
+                    else:
+                        return False
+            return copied > 0
         target.load_state_dict(state, strict=True)
         return True
 
     # For the ancestor, share the native model initialization only within
     # the same stack; different frameworks have different state_dict keys.
-    if p["variant_name"] == "ancestor" and phase == "baseline" and rank == 0:
-        shared_path.parent.mkdir(parents=True, exist_ok=True)
-        # Write to a temporary path and rename, so a rank that reaches the load
-        # below can never observe a half-written checkpoint.
-        staging = shared_path.with_suffix(shared_path.suffix + ".tmp")
-        torch.save(_materialize_state(), staging)
-        os.replace(staging, shared_path)
+    if p["variant_name"] == "ancestor" and phase == "baseline":
+        # Sharded backends need a *collective* gather (ZeRO-3's consolidated
+        # state dict, or DTensor full_tensor). Every rank must therefore take
+        # part even though only rank 0 writes the file - calling it on rank 0
+        # alone deadlocks the collectives.
+        if framework == "deepspeed" and hasattr(model, "zero_optimization_stage") \
+                and model.zero_optimization_stage() >= 3:
+            gathered = _materialize_state()
+            if rank == 0:
+                shared_path.parent.mkdir(parents=True, exist_ok=True)
+                staging = shared_path.with_suffix(shared_path.suffix + ".tmp")
+                torch.save(gathered, staging)
+                os.replace(staging, shared_path)
+        elif rank == 0:
+            shared_path.parent.mkdir(parents=True, exist_ok=True)
+            # Write to a temporary path and rename, so a rank that reaches the
+            # load below can never observe a half-written checkpoint.
+            staging = shared_path.with_suffix(shared_path.suffix + ".tmp")
+            torch.save(_materialize_state(), staging)
+            os.replace(staging, shared_path)
     # Every rank must observe the completed write before any of them loads it.
     if dist.is_initialized():
         dist.barrier()
-    if p["variant_name"] == "ancestor" and phase == "baseline" and rank == 0:
-        pass
-    elif shared_path.exists():
+    # All ranks evaluate the same branch so no rank skips a collective that
+    # another rank performs; only rank 0 actually holds the saved file.
+    is_ancestor_baseline = (p["variant_name"] == "ancestor" and phase == "baseline")
+    if not is_ancestor_baseline and shared_path.exists():
         state = torch.load(shared_path, map_location="cpu", weights_only=True)
         try:
             if _load_state(state):
@@ -474,7 +542,17 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         else:
             if world_size > 1:
                 from torch.nn.parallel import DistributedDataParallel
-                model = DistributedDataParallel(model, device_ids=[local_rank])
+                # A MoE router leaves the experts that received no token in this
+                # batch without gradients. ``find_unused_parameters`` is the
+                # obvious answer but it walks the graph after the fact and then
+                # sees a routed expert reached from more than one branch,
+                # raising "mark a variable ready only once". Declaring the graph
+                # static is the supported configuration for a fixed-shape MoE
+                # block and handles unused experts correctly.
+                model = DistributedDataParallel(
+                    model, device_ids=[local_rank], output_device=local_rank,
+                )
+                model._set_static_graph()
             optimizer = make_optimizer(model)
         if tp_module is not None:
             def _tp_backward(loss):
@@ -603,6 +681,12 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                 )
             optimizer = make_optimizer(model)
             model, optimizer = accelerator.prepare(model, optimizer)
+            # Accelerate wraps DDP internally and offers no hook for the MoE
+            # graph configuration, so declare the fixed graph on the wrapper it
+            # produced. Without this a routed expert reached from two branches
+            # trips DDP's "mark a variable ready only once" check.
+            if world_size > 1 and hasattr(model, "_set_static_graph"):
+                model._set_static_graph()
             backward, optimizer_step = accelerator.backward, optimizer.step
             device = accelerator.device
     elif framework == "megatron-core":
@@ -779,8 +863,19 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                     outputs = model(inputs_embeds=embeds, labels=labels, use_cache=False)
                 else:
                     outputs = model(input_ids=tokens, labels=labels, use_cache=False)
-                loss = outputs.loss
-            probe = outputs.logits.detach().float().reshape(-1)[:64]
+                # Custom native graphs return a mapping so DeepSpeed ZeRO-3 can
+                # locate its hook tensors; HF models return an object with
+                # attributes. Accept both.
+                loss = outputs["loss"] if isinstance(outputs, dict) else outputs.loss
+            logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
+            # Under tensor parallelism logits can be a DTensor. Reshaping one
+            # triggers its collective layout conversion, which deadlocks a
+            # sharded run, so take the local shard first.
+            from torch.distributed.tensor import DTensor as _DT
+            logits_local = logits.to_local() if isinstance(logits, _DT) else logits
+            # Detach from any DTensor bookkeeping before slicing: the slice is
+            # only a diagnostic probe and must not participate in a collective.
+            probe = logits_local.detach().float().reshape(-1)[:64].clone()
         if not (framework == "megatron-core" and p["parallel"]["pp"] == 2):
             backward(loss)
         if framework == "megatron-core" and (p["parallel"]["dp"] > 1 or p["parallel"]["cp"] > 1):
@@ -805,7 +900,14 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             dist.all_reduce(loss_metric, op=dist.ReduceOp.SUM, group=cp_group)
             loss_metric.div_(dist.get_world_size(cp_group))
         grad = next((q.grad for q in model.parameters() if q.grad is not None), None)
-        grad_max = float(grad.detach().abs().max().item()) if grad is not None else None
+        if grad is None:
+            grad_max = None
+        else:
+            # A DTensor gradient's reductions are collective; localise it first
+            # so this metric cannot desynchronise a tensor-parallel group.
+            from torch.distributed.tensor import DTensor as _DTG
+            grad_local = grad.to_local() if isinstance(grad, _DTG) else grad
+            grad_max = float(grad_local.detach().abs().max().item())
         optimizer_step()
         torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - t0
@@ -833,7 +935,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                         "tensors_saved": False,
                     })
             records.append({
-                "step": step, "loss": float(loss_metric.item()),
+                "step": step, "loss": float(loss_metric.item() if not hasattr(loss_metric, "to_local") else loss_metric.to_local().item()),
                 "grad_max": grad_max, "elapsed_seconds": round(elapsed, 6),
                 "peak_gpu_memory_bytes": int(torch.cuda.max_memory_allocated(device)),
             })

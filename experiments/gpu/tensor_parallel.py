@@ -340,4 +340,6 @@ def step(model, optimizer) -> None:
             update.addcdiv_(exp_avg, denom, value=1.0 / bias1)
             with torch.no_grad():
                 local_param.add_(update, alpha=-lr)
-    optimizer.zero_grad(set_to_none=True)
+    # Intentionally no zero_grad here: the training loop owns the gradient
+    # lifecycle. Clearing DTensor gradients inside this helper re-enters their
+    # collective bookkeeping and deadlocked the second step of a TP run.
