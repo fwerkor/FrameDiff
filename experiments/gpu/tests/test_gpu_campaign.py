@@ -175,7 +175,7 @@ def test_pangu_gpt2_gqa_variants_must_not_be_reported_as_executed():
         "config_num_query_groups_equal_heads",
     ):
         p = profile("pangu", name, "pytorch-native", scale="smoke")
-        assert any("no GQA" in reason for reason in p["unsupported"])
+        assert any("no KV-group projection" in reason for reason in p["unsupported"]), p["unsupported"]
 
 
 def test_fsdp_default_budget_and_explicit_tp_without_fallback():

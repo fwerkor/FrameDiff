@@ -54,6 +54,12 @@ CONFIG_KEYS = {
     "use_fused_moe_token_permute_and_unpermute",
 }
 OPTIMIZER_KEYS = {"lr", "weight_decay"}
+# Fields that exist only inside a multi-latent-attention block.
+MLA_ONLY_KEYS = {
+    "kv_channels", "qk_head_dim", "qk_pos_emb_head_dim",
+    "kv_lora_rank", "q_lora_rank", "qk_rope_head_dim",
+    "qk_nope_head_dim", "v_head_dim",
+}
 PRECISION_KEYS = {"bf16", "fp16", "params_dtype", "accumulate_allreduce_grads_in_fp32"}
 SPECIAL_VARIANTS = {
     "parallel_tp1", "parallel_tp2", "parallel_tp4",
@@ -416,7 +422,25 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         scope = str(mutation.get("scope", ""))
         name = str(mutation.get("variant_name", variant))
         if changes - (CONFIG_KEYS | OPTIMIZER_KEYS | PRECISION_KEYS):
-            unsupported.append("unmapped config fields: " + ", ".join(sorted(changes - (CONFIG_KEYS | OPTIMIZER_KEYS | PRECISION_KEYS))))
+            unknown = changes - (CONFIG_KEYS | OPTIMIZER_KEYS | PRECISION_KEYS)
+            # MLA-only projection dimensions belong to the latent-attention
+            # block. When the frozen source disables MLA they cannot reach any
+            # GPU graph, which the DeepSeek check below states explicitly.
+            mla_only = unknown & MLA_ONLY_KEYS
+            if unknown - MLA_ONLY_KEYS:
+                unsupported.append(
+                    "unmapped config fields: "
+                    + ", ".join(sorted(unknown - MLA_ONLY_KEYS))
+                )
+            elif mla_only and family == "deepseek_v3" and not features.get("multi_latent_attention", False):
+                unsupported.append(
+                    "prepared DeepSeek source has multi_latent_attention=False; "
+                    "standalone MLA projection mutations cannot affect any faithful GPU GPT"
+                )
+            elif mla_only:
+                unsupported.append(
+                    "MLA projection fields are not mapped for this architecture"
+                )
         if scope == "launcher":
             if variant not in SPECIAL_VARIANTS:
                 unsupported.append("unmapped launcher mutation: " + variant)
@@ -446,7 +470,14 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("unsupported CUDA runtime mutation: " + variant)
         elif scope in ("config", "optimizer_env"):
             if not changes and not _mapping(_mapping(mutation.get("runtime_overrides")).get("optimizer_env")):
-                unsupported.append("configuration mutation has no translated GPU effect: " + variant)
+                # The recorded mutation leaves every effective field at its
+                # ancestor value, so running it would produce a numerically
+                # identical baseline/perturb pair. This is an objective no-op in
+                # the original data, not a missing implementation.
+                unsupported.append(
+                    "NO_OP: recorded mutation matches the ancestor exactly "
+                    "(no changed field): " + variant
+                )
         elif not changes:
             unsupported.append("mutation scope has no translated GPU effect: " + scope)
         # Flash attention used to be rejected for every binding. It is now a
@@ -457,27 +488,35 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         # cannot disagree about what is implemented.
         if "num_moe_experts" in changes and family not in ("mixtral", "deepseek_v3", "grok1"):
             unsupported.append("MoE changes are not mapped for this architecture")
-        if variant == "parallel_context_parallel_2":
-            if framework != "megatron-core":
-                unsupported.append("context parallelism requires Megatron-Core")
-            elif family not in MEGATRON_FAMILIES:
-                unsupported.append("native Megatron GPT path not qualified for this family")
+        if variant == "parallel_context_parallel_2" and framework == "megatron-core" and family not in MEGATRON_FAMILIES:
+            # Context parallelism itself is handled by the parallelism section
+            # below; here only the Megatron family qualification applies.
+            unsupported.append("native Megatron GPT path not qualified for this family")
         if variant == "parallel_expert_parallel_2" and not _optional_int(c.get("num_moe_experts") or features.get("num_experts")):
             unsupported.append("expert parallelism requires a native MoE model")
         if "qk_layernorm" in changes and family == "gpt2" and framework != "megatron-core":
-            unsupported.append("Q/K per-head RMSNorm is not mapped for fused GPT2 projections")
+            unsupported.append(
+                "INAPPLICABLE: Pangu/GPT-2 uses a fused Conv1D QKV projection with no "
+                "separate per-head Q/K tensors to normalise"
+            )
         if "normalization" in changes and family == "gpt2":
             unsupported.append("Pangu already uses LayerNorm: no numerical/structural change")
         # Original DeepSeek has MLA disabled; its GQA groups now reach a
         # real native non-MLA Q/K/V head projection instead of an HF no-op.
         if family == "gpt2" and "num_query_groups" in changes and framework != "megatron-core":
             unsupported.append(
-                "HF GPT2 attention has no GQA/KV-group projection: mutation is a native no-op"
+                "INAPPLICABLE: HF GPT-2 attention has no KV-group projection; "
+                "the mutation cannot change the graph"
             )
         if family == "baichuan2" and "num_query_groups" in changes and int(c.get("num_query_groups", c.get("num_attention_heads", 1))) > int(c.get("num_attention_heads", 1)):
             unsupported.append("KV groups exceed heads")
         if "first_k_dense_replace" in changes and family != "deepseek_v3":
-            unsupported.append("first_k_dense_replace is not implemented for this model")
+            # Mixtral and Grok-1 are all-layer MoE: every decoder layer owns a
+            # router, so there is no dense prefix to replace.
+            unsupported.append(
+                "NO_OP: %s is all-layer MoE (no dense prefix exists), so "
+                "first_k_dense_replace=0 cannot change the graph" % str(family)
+            )
         if "n_shared_experts" in changes and family not in (
             "deepseek_v3", "mixtral", "grok1"
         ):
@@ -489,10 +528,23 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         # Other families have no original gated_linear_unit mutation.
         routed_megatron = framework == "megatron-core" and family == "deepseek_v3"
         if "moe_router_pre_softmax" in changes and family not in ("grok1", "deepseek_v3"):
-            unsupported.append("router-softmax change needs native Grok/DeepSeek routed experts")
+            # Mixtral's only routing form is softmax-then-topk-then-renormalise,
+            # so a pre/post-softmax toggle has no second implementation.
+            unsupported.append(
+                "NO_OP: HF Mixtral routing is always softmax-then-topk-then-renormalise; "
+                "there is no post-softmax variant to select"
+                if family == "mixtral" else
+                "router-softmax change needs native Grok/DeepSeek routed experts"
+            )
         native_mixtral_router = family == "mixtral" and framework != "megatron-core"
+        # Megatron-Core implements every load-balancing strategy natively, so a
+        # Mixtral MoE model on Megatron is real rather than unmapped.
+        megatron_moe_router = framework == "megatron-core" and bool(
+            _optional_int(c.get("num_moe_experts") or features.get("num_experts"))
+        )
         if "moe_router_load_balancing_type" in changes and (
-            family not in ("grok1", "deepseek_v3") and not native_mixtral_router
+            family not in ("grok1", "deepseek_v3")
+            and not native_mixtral_router and not megatron_moe_router
         ):
             unsupported.append("router load balancing change is not mapped")
         if "moe_aux_loss_coeff" in changes and (
@@ -500,7 +552,12 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         ):
             unsupported.append("router aux coefficient change is not mapped")
         if "moe_layer_freq" in changes and framework != "megatron-core" and family != "deepseek_v3":
-            unsupported.append("periodic MoE layer frequency needs a native model path")
+            unsupported.append(
+                "NO_OP: %s routes every layer, so moe_layer_freq=2 would remove "
+                "routers the original architecture does not have" % str(family)
+                if family in ("mixtral", "grok1") else
+                "periodic MoE layer frequency needs a native model path"
+            )
         if family == "deepseek_v3" and not features.get("multi_latent_attention", False) and changes & {
             "kv_lora_rank", "q_lora_rank", "qk_head_dim", "qk_pos_emb_head_dim",
             "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "kv_channels",
