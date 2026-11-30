@@ -80,32 +80,51 @@ class _BaichuanAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, seq, hidden = x.shape
+        packed = self.W_pack(x)
+        # Under tensor parallelism W_pack is column-sharded, so each rank owns a
+        # contiguous q|k|v slice proportionally. Derive the local head counts
+        # from the real projection width instead of the global config.
+        local_heads = packed.shape[-1] * self.num_heads // (
+            self.hidden_size + 2 * self.num_groups * self.head_dim
+        )
+        local_groups = packed.shape[-1] * self.num_groups // (
+            self.hidden_size + 2 * self.num_groups * self.head_dim
+        )
         q, k, v = torch.split(
-            self.W_pack(x),
-            (self.hidden_size, self.num_groups * self.head_dim, self.num_groups * self.head_dim), dim=-1
+            packed,
+            (local_heads * self.head_dim, local_groups * self.head_dim,
+             local_groups * self.head_dim), dim=-1
         )
         def head(t, h):
             return t.reshape(b, seq, h, self.head_dim).transpose(1, 2)
-        q, k, v = head(q, self.num_heads), head(k, self.num_groups), head(v, self.num_groups)
+        q, k, v = head(q, local_heads), head(k, local_groups), head(v, local_groups)
         q, k = self.q_norm(q), self.k_norm(k)
         if self.position_type == "rope":
             q, k = _rotary(q, k)
             mask = None
         elif self.position_type == "alibi":
+            # ALiBi slopes are indexed by the global head order; when sharded,
+            # each rank must use its own offset so the bias stays faithful.
+            offset = 0
+            if local_heads != self.num_heads:
+                import torch.distributed as dist
+                if dist.is_initialized():
+                    offset = dist.get_rank() * local_heads
+            heads = torch.arange(offset, offset + local_heads, dtype=torch.float32, device=x.device)
             position = torch.arange(seq, dtype=torch.float32, device=x.device)
             distance = (position.view(1, -1) - position.view(-1, 1)).abs()
-            slopes = torch.pow(2., -8 * (torch.arange(self.num_heads, dtype=torch.float32, device=x.device) + 1) / self.num_heads)
-            mask = (-slopes.view(self.num_heads, 1, 1) * distance).to(x.dtype)
+            slopes = torch.pow(2., -8 * (heads + 1) / self.num_heads)
+            mask = (-slopes.view(local_heads, 1, 1) * distance).to(x.dtype)
             upper = torch.ones((seq, seq), dtype=torch.bool, device=x.device).triu(1)
             mask = mask.masked_fill(upper, float("-inf")).unsqueeze(0)
         else:
             raise ValueError("unknown Baichuan positional type: " + self.position_type)
-        if self.num_groups != self.num_heads:
-            factor = self.num_heads // self.num_groups
+        if local_groups != local_heads:
+            factor = local_heads // local_groups
             k = k.repeat_interleave(factor, dim=1)
             v = v.repeat_interleave(factor, dim=1)
         context = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=mask is None)
-        return self.o_proj(context.transpose(1, 2).contiguous().reshape(b, seq, hidden))
+        return self.o_proj(context.transpose(1, 2).contiguous().reshape(b, seq, -1))
 
 
 class _SwiGLU(nn.Module):
@@ -164,18 +183,34 @@ class _GrokAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, seq, hidden = x.shape
+        # Under tensor parallelism each rank owns a slice of the query/key/value
+        # heads, so the reshaping must use the local projection width rather
+        # than the global head count. Without TP these are identical.
+        # ``parallelize_module`` wraps a sharded Linear in a DTensor adapter
+        # whose ``out_features`` still reports the *global* width, so read the
+        # real local tensor shape instead.
+        def local_width(proj, fallback):
+            weight = getattr(proj, "weight", None)
+            if weight is not None and hasattr(weight, "to_local"):
+                return weight.to_local().shape[0]
+            return getattr(proj, "out_features", fallback)
+
+        local_heads = local_width(self.query, self.heads) // self.dim
+        local_groups = local_width(self.key, self.groups) // self.dim
         def head(t, nh):
             return t.view(b, seq, nh, self.dim).transpose(1, 2).contiguous()
-        q = self.q_norm(head(self.query(x), self.heads))
-        k = self.k_norm(head(self.key(x), self.groups))
-        v = head(self.value(x), self.groups)
+        q = self.q_norm(head(self.query(x), local_heads))
+        k = self.k_norm(head(self.key(x), local_groups))
+        v = head(self.value(x), local_groups)
         q, k = _rotary(q, k, fused=self.use_fused_rotary)
-        if self.groups != self.heads:
-            factor = self.heads // self.groups
+        # With sharded KV heads the ratio stays integral only when the global
+        # group count is divisible by the TP degree (validated in profile.py).
+        if local_groups != local_heads:
+            factor = local_heads // local_groups
             k = k.repeat_interleave(factor, dim=1)
             v = v.repeat_interleave(factor, dim=1)
         context = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        context = context.transpose(1, 2).contiguous().view(b, seq, hidden)
+        context = context.transpose(1, 2).contiguous().reshape(b, seq, -1)
         return self.linear(context) * self.output_multiplier
 
 

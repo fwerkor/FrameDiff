@@ -334,6 +334,11 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     torch.manual_seed(p["seed"])
     torch.cuda.manual_seed_all(p["seed"])
     torch.backends.cudnn.deterministic = True
+    # Shared-weight synchronisation below needs a live process group, and the
+    # non-Megatron multi-device paths need it anyway, so establish it before any
+    # rank reads or writes the ancestor checkpoint.
+    if framework != "megatron-core" and world_size > 1 and not dist.is_initialized():
+        dist.init_process_group("nccl")
     if framework == "megatron-core":
         model = _prepare_megatron(p, device, p["training"]["precision"])
     else:
@@ -345,7 +350,16 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     # the same stack; different frameworks have different state_dict keys.
     if p["variant_name"] == "ancestor" and phase == "baseline" and rank == 0:
         shared_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({k: (v.detach().cpu().clone() if torch.is_tensor(v) else v) for k, v in model.state_dict().items()}, shared_path)
+        # Write to a temporary path and rename, so a rank that reaches the load
+        # below can never observe a half-written checkpoint.
+        staging = shared_path.with_suffix(shared_path.suffix + ".tmp")
+        torch.save({k: (v.detach().cpu().clone() if torch.is_tensor(v) else v) for k, v in model.state_dict().items()}, staging)
+        os.replace(staging, shared_path)
+    # Every rank must observe the completed write before any of them loads it.
+    if dist.is_initialized():
+        dist.barrier()
+    if p["variant_name"] == "ancestor" and phase == "baseline" and rank == 0:
+        pass
     elif shared_path.exists():
         state = torch.load(shared_path, map_location="cpu", weights_only=True)
         try:
@@ -368,14 +382,41 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             eps=training["adam_eps"],
         )
 
+    parallel = p["parallel"]
+    use_tp = parallel["tp"] > 1 and framework != "megatron-core"
+    use_fsdp = parallel.get("fsdp") and framework != "megatron-core"
+    tp_module = None
+
     if framework == "pytorch-native":
         model = model.to(device)
-        if world_size > 1:
+        if world_size > 1 and not dist.is_initialized():
             dist.init_process_group("nccl")
-            from torch.nn.parallel import DistributedDataParallel
-            model = DistributedDataParallel(model, device_ids=[local_rank])
-        optimizer = make_optimizer(model)
-        if p["training"]["precision"] == "fp16":
+        if use_tp:
+            # Real tensor sharding: different arithmetic, not FSDP.
+            from . import tensor_parallel
+            model = tensor_parallel.shard(
+                model, p["family"], parallel["tp"],
+                has_moe=bool(p["moe"]["num_experts"]),
+            )
+            tp_module = tensor_parallel
+            optimizer = make_optimizer(model)
+        elif use_fsdp:
+            from torch.distributed.fsdp import fully_shard
+            model = fully_shard(model)
+            optimizer = make_optimizer(model)
+        else:
+            if world_size > 1:
+                from torch.nn.parallel import DistributedDataParallel
+                model = DistributedDataParallel(model, device_ids=[local_rank])
+            optimizer = make_optimizer(model)
+        if tp_module is not None:
+            def _tp_backward(loss):
+                loss.backward()
+            def _tp_step():
+                tp_module.allreduce_grads(model)
+                tp_module.step(model, optimizer)
+            backward, optimizer_step = _tp_backward, _tp_step
+        elif p["training"]["precision"] == "fp16":
             scaler = torch.amp.GradScaler("cuda")
             backward = lambda loss: scaler.scale(loss).backward()
             def optimizer_step():
@@ -386,38 +427,81 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     elif framework == "deepspeed":
         # DeepSpeed otherwise attempts mpi4py discovery for single-GPU jobs.
         # A complete explicit single-node rank environment is sufficient.
+        # MASTER_PORT must be the port this run actually launched with, so an
+        # inherited value wins over the fallback.
         os.environ.setdefault("RANK", str(rank))
         os.environ.setdefault("LOCAL_RANK", str(local_rank))
         os.environ.setdefault("WORLD_SIZE", str(world_size))
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", "29637")
+        # ZeRO-3 needs an initialised process group for its parameter gather and
+        # reduce-scatter; relying on deepspeed.initialize to create one hangs.
+        if world_size > 1 and not dist.is_initialized():
+            dist.init_process_group("nccl")
         import deepspeed
         model = model.to(device)
         ds = {
             "train_micro_batch_size_per_gpu": p["training"]["micro_batch_size"],
             "gradient_accumulation_steps": 1,
-            "zero_optimization": {"stage": 1},
+            # ZeRO-3 shards parameters, gradients and optimizer state exactly
+            # like FSDP; ZeRO-1 would leave parameters replicated.
+            "zero_optimization": {"stage": 3 if use_fsdp else 1},
             "steps_per_print": 10,
             "bf16": {"enabled": p["training"]["precision"] == "bf16"},
             "fp16": {"enabled": p["training"]["precision"] == "fp16"},
         }
-        optimizer = make_optimizer(model)
-        model, optimizer, _, _ = deepspeed.initialize(
-            model=model, model_parameters=model.parameters(), optimizer=optimizer, config=ds
-        )
+        if use_tp:
+            # DeepSpeed AutoTP performs the tensor sharding itself.
+            ds["tensor_parallel"] = {"autotp_size": parallel["tp"]}
+            # AutoTP requires a torch Adam implementation in this build; the
+            # fused CUDA op needs ninja at import time.
+            ds["optimizer"] = {"type": "Adam",
+                              "params": {"lr": training["learning_rate"],
+                                         "torch_adam": True}}
+            model, optimizer, _, _ = deepspeed.initialize(model=model, config=ds)
+        else:
+            optimizer = make_optimizer(model)
+            model, optimizer, _, _ = deepspeed.initialize(
+                model=model, model_parameters=model.parameters(),
+                optimizer=optimizer, config=ds,
+            )
         backward, optimizer_step = model.backward, model.step
     elif framework == "transformers-accelerate":
-        from accelerate import Accelerator
-        accelerator = Accelerator(mixed_precision="no" if p["training"]["precision"] == "fp32" else p["training"]["precision"])
-        optimizer = make_optimizer(model)
-        model, optimizer = accelerator.prepare(model, optimizer)
-        backward, optimizer_step = accelerator.backward, optimizer.step
-        device = accelerator.device
+        if use_tp:
+            # Accelerate has no tensor-parallel primitive of its own; the
+            # sharding comes from torch DTensor, and Accelerate keeps driving
+            # the backward/step loop.
+            from . import tensor_parallel
+            model = model.to(device)
+            model = tensor_parallel.shard(
+                model, p["family"], parallel["tp"],
+                has_moe=bool(p["moe"]["num_experts"]),
+            )
+            tp_module = tensor_parallel
+            optimizer = make_optimizer(model)
+            def _tp_backward(loss):
+                loss.backward()
+            def _tp_step():
+                tp_module.allreduce_grads(model)
+                tp_module.step(model, optimizer)
+            backward, optimizer_step = _tp_backward, _tp_step
+        else:
+            from accelerate import Accelerator
+            # Accelerate's multi-GPU=DDP path needs a live process group; it
+            # does not create one when only torchrun env vars are present.
+            if world_size > 1 and not dist.is_initialized():
+                dist.init_process_group("nccl")
+            accelerator = Accelerator(mixed_precision="no" if p["training"]["precision"] == "fp32" else p["training"]["precision"])
+            optimizer = make_optimizer(model)
+            model, optimizer = accelerator.prepare(model, optimizer)
+            backward, optimizer_step = accelerator.backward, optimizer.step
+            device = accelerator.device
     elif framework == "megatron-core":
         optimizer = make_optimizer(model)
         backward, optimizer_step = lambda loss: loss.backward(), optimizer.step
     else:
         raise ValueError("unsupported framework " + framework)
+
 
     if p["variant_name"] == "runtime_recompute_granularity_full" and framework != "megatron-core":
         base = _identity(model)
