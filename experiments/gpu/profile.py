@@ -387,8 +387,10 @@ FSDP_FRAMEWORKS = {
 # Device budget of the dedicated eight-A6000 campaign.
 CAMPAIGN_DEVICES = 8
 # Frameworks with a qualified real tensor-parallel implementation. Megatron
-# has it natively; the other stacks would need DTensor/AutoTP plans per family.
-TP_FRAMEWORKS = {"megatron-core"}
+# has it natively; the other three shard through torch DTensor (PyTorch and
+# Accelerate) or DeepSpeed AutoTP, verified on A6000 at TP=2 and TP=4.
+TP_FRAMEWORKS = {"megatron-core", "pytorch-native", "deepspeed",
+                 "transformers-accelerate"}
 
 
 def profile(model: str, variant: str, framework: str, *, scale: str = "paper", steps: int = 1, seed: int = 43, perturb_eps: float = 1e-5) -> dict:
@@ -418,8 +420,13 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         if scope == "launcher":
             if variant not in SPECIAL_VARIANTS:
                 unsupported.append("unmapped launcher mutation: " + variant)
-            elif variant in ("parallel_tp2", "parallel_tp4", "parallel_pipeline_parallel_2", "parallel_expert_parallel_2", "parallel_context_parallel_2") and framework != "megatron-core":
-                unsupported.append("true model parallelism requires Megatron-Core")
+            elif variant in ("parallel_tp2", "parallel_tp4") and framework not in TP_FRAMEWORKS:
+                unsupported.append("tensor parallelism has no implementation in " + framework)
+            elif variant in ("parallel_pipeline_parallel_2", "parallel_expert_parallel_2", "parallel_context_parallel_2") and framework != "megatron-core":
+                unsupported.append(
+                    "INAPPLICABLE: %s needs a Megatron-Core schedule/collective; "
+                    "FSDP and DTensor TP do not provide it" % variant
+                )
         elif scope in ("runtime_args", "env", "runtime_control", "config") and variant in (
             RUNTIME_SUPPORTED | {"precision_bf16_on", "precision_fp16_on"}
         ):

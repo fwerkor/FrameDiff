@@ -35,10 +35,10 @@ def test_dependency_in_manifest_and_actual_parallel_resource():
     tp = [t for t in tasks if t.variant == "parallel_tp2"]
     assert len(tp) == 2
     assert any(not t.unsupported for t in tp if t.framework == "megatron-core")
-    assert any(t.unsupported for t in tp if t.framework == "pytorch-native")
-    # Megatron spends two devices on tensor sharding and the rest of the
-    # eight-device budget on data parallelism.
-    assert all(t.gpus_needed == 8 for t in tp if t.framework == "megatron-core")
+    # Tensor parallelism is implemented for every stack, so both TP tasks are
+    # runnable; they still reserve the full eight-device budget (2 TP x 4 DP).
+    assert all(not t.unsupported for t in tp)
+    assert all(t.gpus_needed == 8 for t in tp)
 
 
 def test_planning_is_hardware_free_and_persists_legacy_output_contract(tmp_path):

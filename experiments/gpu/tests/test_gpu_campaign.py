@@ -50,9 +50,12 @@ def test_real_megatron_topology_and_no_fake_tp_for_pytorch():
     # parallelism, matching the original eight-device budget.
     assert tp["parallel"]["world_size"] == 8
     assert not tp["unsupported"]
-    no_fake = profile("qwen2", "parallel_tp2", "pytorch-native", scale="smoke")
-    assert no_fake["unsupported"]
-    assert "model parallelism" in no_fake["unsupported"][0] or "TP=2" in no_fake["unsupported"][0]
+    # The non-Megatron stacks now shard through torch DTensor / DeepSpeed
+    # AutoTP, so TP is a real (not substituted) path for them as well.
+    for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
+        native = profile("qwen2", "parallel_tp2", framework, scale="smoke")
+        assert not native["unsupported"], (framework, native["unsupported"])
+        assert native["parallel"]["mode"] == "tensor"
 
 
 def test_new_architectures_are_native_not_aliases():
@@ -193,10 +196,12 @@ def test_fsdp_default_budget_and_explicit_tp_without_fallback():
         assert p["parallel"]["world_size"] == 8
     p = profile("qwen2", "parallel_pipeline_parallel_2", "megatron-core")
     assert p["parallel"]["tp"] == 1 and p["parallel"]["pp"] == 2
-    # A framework without real tensor-sharding cannot claim TP support.
+    # A framework without a Megatron-style layer schedule cannot claim PP.
     for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
-        p = profile("qwen2", "parallel_tp2", framework)
+        p = profile("qwen2", "parallel_pipeline_parallel_2", framework)
         assert p["unsupported"]
-        assert any("TP=2" in r or "model parallelism" in r for r in p["unsupported"])
+        assert any("Megatron-Core" in r for r in p["unsupported"])
         # But the plain FSDP ancestor is runnable on every stack.
         assert not profile("qwen2", "ancestor", framework)["unsupported"]
+        # And real tensor parallelism is implemented natively for them.
+        assert not profile("qwen2", "parallel_tp2", framework)["unsupported"]
