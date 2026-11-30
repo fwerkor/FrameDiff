@@ -125,3 +125,12 @@ def test_legacy_plan_migration_keeps_source_fingerprint(tmp_path):
     assert not (root / "plan").exists()
     assert (canonical / "manifest.json").read_bytes() == manifest
     assert set(p.name for p in root.iterdir()) == {"records"}
+
+
+
+def test_component_metrics_do_not_make_third_campaign_root(tmp_path):
+    from experiments.gpu.stage import _component_output_root
+    stage = tmp_path / "output/qwen2/ancestor/pytorch-native-baseline"
+    assert _component_output_root(stage) == (
+        tmp_path / "records/res/component_level"
+    )

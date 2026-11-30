@@ -229,7 +229,10 @@ def _component_output_root(stage_output: Path) -> Path:
     output_root = stage_output.parents[2]
     if output_root.resolve() == (EXPERIMENTS_ROOT / "fullnet" / "output").resolve():
         return EXPERIMENTS_ROOT / "res" / "component_level"
-    return output_root.parent / "res" / "component_level"
+    # A custom one-command campaign has a single Ascend-like public tree:
+    # output/ and records/. Keep RQ1/RQ2 companion metrics in records/res/
+    # rather than silently creating a third top-level res/ directory.
+    return output_root.parent / "records" / "res" / "component_level"
 
 
 def _save_component_trace(samples, *, stage_output, stage_records, phase, step, profile):

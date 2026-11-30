@@ -139,7 +139,9 @@ status and analysis. final_output.pt is recognized by the original
 full-network result validator; execution.csv and training_log.csv contain
 the original Iteration and Loss columns, plus CUDA measurements.
 Additional traced components, if requested, are stored in their stage's
-output/ directory and indexed in trace_index.jsonl.
+output/ directory and indexed in trace_index.jsonl. Component-level RQ1/RQ2
+companion metrics live in records/res/component_level/ within the same root
+rather than creating an extra top-level directory.
 
 Necessary differences: each framework has a distinct native weight layout
 and therefore its own shared_weight.<framework>.pth. Megatron samples
