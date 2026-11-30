@@ -66,9 +66,26 @@ Measured parallel-training properties:
   ranks (ratio 0.5), i.e. genuinely sharded;
 * TP=2, TP=4 and TP=8 all complete one step with shared-ancestor alignment.
 
-Known limitation: **two-step tensor-parallel training still stalls on the second
-iteration** for the non-Megatron stacks. Single-step TP and all FSDP/DP paths are
-unaffected. This is recorded as a real gap, not hidden.
+Every parallel arm also completes a **two-step** training run, which is what
+exercises the optimizer update:
+
+| Variant | Framework | Result |
+|---|---|---|
+| `tp2_dp4` | pytorch-native | PASS 7.66509533 |
+| `tp4_dp2` | pytorch-native | PASS 7.66509628 |
+| `tp8_dp1` | pytorch-native | PASS 7.66509533 |
+| `tp2_dp4_sp` / `tp4_dp2_sp` | pytorch-native | PASS 7.66509533 / 7.66509628 |
+| `dp2` / `dp4` | pytorch-native | PASS 7.66508150 / 7.66505575 |
+| `tp2_dp4` | deepspeed (AutoTP) | PASS 7.66505575 |
+| `tp2_dp4` | transformers-accelerate (DTensor) | PASS 7.66509533 |
+| `pp2` / `cp2` | megatron-core | PASS 7.66505957 / 7.66505957 |
+| `ep2` | megatron-core | PASS 7.63882637 (different router arithmetic) |
+
+An earlier revision of this document reported a two-step TP stall. That was a
+diagnosis error: the harness ran the ancestor and the variant in one process,
+and `train()` tears down the process group when it returns, so the second
+`train()` call hung. Each stage must be its own process, which is how the
+scheduler launches them. Running the arms separately, all of them pass.
 
 **Parallelism policy:** ordinary configurations run fully sharded data
 parallel across the eight-device budget (`dp=8`, `mode=fsdp`). FSDP all-gathers

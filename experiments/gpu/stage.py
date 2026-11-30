@@ -314,12 +314,26 @@ def _pipeline_forward_backward(model, tokens, labels, pos, mask, p, *, device):
     return loss_value
 
 
+def _run_stage_once(*_args, **_kwargs):
+    """Marker used to detect an illegal second ``train`` call in one process."""
+
+
 def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: Path) -> dict:
     import torch
     import torch.distributed as dist
 
     if not torch.cuda.is_available():
         raise RuntimeError("NVIDIA CUDA device required; GPU fallback to CPU is forbidden")
+    if getattr(_run_stage_once, "called", False):
+        # ``train`` tears the process group down before returning, so a second
+        # call in the same interpreter would hang on a dead group. The scheduler
+        # launches exactly one stage per process; fail loudly if that contract
+        # is broken instead of deadlocking.
+        raise RuntimeError(
+            "train() may run only once per process; launch each stage in its "
+            "own process (a previous call already tore down the process group)."
+        )
+    _run_stage_once.called = True
     framework = p["framework"]
     rank, local_rank, world_size = _distributed_env()
     if local_rank >= torch.cuda.device_count():
