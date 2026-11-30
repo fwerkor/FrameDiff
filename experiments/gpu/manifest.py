@@ -20,6 +20,18 @@ def digest(data: dict) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+# Measured per-stage footprint of one two-step stage at smoke scale: the final
+# probe tensor, one component tensor set (step 0 only), CSV/JSON metadata. A
+# paper-scale stage keeps the same tensor count but larger probes, so the same
+# order of magnitude applies and the estimate is deliberately generous.
+STAGE_OUTPUT_BYTES = 8 * 1024 * 1024
+
+
+def _estimate_output_bytes(jobs: list[dict]) -> int:
+    """Total bytes a frozen plan is expected to write (output + records)."""
+    return len(jobs) * 2 * STAGE_OUTPUT_BYTES
+
+
 def create_manifest(
     selected_models: list[str], frameworks: list[str], *,
     scale: str, gpu_ids: list[int], workers: int,
@@ -102,6 +114,10 @@ def create_manifest(
         "original_mutation_inputs": sum(source_counts.values()) - len(source_counts),
         "logical_jobs": len(jobs),
         "training_stages": 2 * len(jobs),
+        # Rough on-disk footprint so a campaign can refuse to start on a volume
+        # that cannot hold its results. Component tensors are only written on
+        # step 0, so the estimate does not scale with --steps.
+        "estimated_output_bytes": _estimate_output_bytes(jobs),
         "source_code_variants_by_model": {m: len(variants(m)) for m in selected_models},
         "scale": scale, "seed": seed, "steps": steps, "epsilon": perturb_eps,
         "all_variants": all_variants,

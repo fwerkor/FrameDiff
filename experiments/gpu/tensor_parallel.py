@@ -195,6 +195,9 @@ def shard(model, family: str, tp: int, *, has_moe: bool = False):
     if sharded == 0:
         raise RuntimeError("TP plan did not shard a single parameter")
     model._framediff_tp_mesh = tp_mesh
+    model._framediff_mesh = mesh
+    model._framediff_dp_group = mesh["dp"].get_group()
+    model._framediff_tp_group = tp_mesh.get_group()
     model._framediff_tp_sharded = sharded
     return model
 
@@ -205,13 +208,16 @@ def _local(tensor):
 
 
 def allreduce_grads(model, group=None, average: bool = True) -> None:
-    """Reduce gradients across the *replicating* ranks only.
+    """Synchronise gradients across data-parallel replicas of a TP model.
 
-    TP-sharded parameters are already reduced inside their DTensor operators;
-    replicating them again would double-count. Replicated parameters (norms,
-    embeddings, router) still need an all-reduce, but only across the data
-    parallel group - reducing over the whole world would mix distinct TP
-    shards.
+    In TP x DP training each replica is a full copy of the *sharded* graph, so
+    the reduction must run over the DP group only. Reducing over the whole
+    world would mix ranks that hold different tensor shards of the same
+    parameters, which silently corrupts the update.
+
+    Sharded (``Shard``-placed) gradients have already been reduced by their own
+    DTensor operator, so re-reducing them would double-count. Replicated
+    gradients (norms, embeddings, router) still need an explicit all-reduce.
     """
     import torch.distributed as dist
     from torch.distributed.tensor import DTensor
@@ -219,25 +225,47 @@ def allreduce_grads(model, group=None, average: bool = True) -> None:
     if not dist.is_initialized() or dist.get_world_size() == 1:
         return
     if group is None:
-        mesh = getattr(model, "_framediff_tp_mesh", None)
-        if mesh is not None:
-            try:
-                group = mesh.get_group()
-            except Exception:
-                group = None
+        group = getattr(model, "_framediff_dp_group", None)
+    if group is None:
+        # No DP replication was configured: nothing to synchronise.
+        return
     size = dist.get_world_size(group)
+    if size <= 1:
+        return
     for parameter in model.parameters():
         grad = parameter.grad
         if grad is None:
             continue
         if isinstance(grad, DTensor):
             if not grad.placements[0].is_replicate():
-                # Already reduced by the sharded operator.
+                # Shard-placed: already reduced by the sharded operator.
                 continue
             grad = grad.to_local()
         dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=group)
         if average:
             grad.div_(size)
+
+
+def broadcast_parameters(model, group=None) -> None:
+    """Make every DP replica start from the same weights.
+
+    Tensor parallelism random-initialises each shard with the same RNG stream,
+    so replicated parameters agree by construction, but the bootstrap and any
+    rank-local initialisation do not. Broadcast from DP rank 0 of each TP group
+    so a mixed TP x DP run is well defined.
+    """
+    import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
+
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    if group is None:
+        group = getattr(model, "_framediff_dp_group", None)
+    if group is None or dist.get_world_size(group) <= 1:
+        return
+    for parameter in model.parameters():
+        target = parameter.to_local() if isinstance(parameter, DTensor) else parameter
+        dist.broadcast(target.data, src=dist.get_global_rank(group, 0), group=group)
 
 
 def step(model, optimizer) -> None:
@@ -254,6 +282,12 @@ def step(model, optimizer) -> None:
         optimizer.step()
         return
     for group in optimizer.param_groups:
+        # Only the Adam family has DTensor-incompatible foreach kernels in this
+        # pipeline, but the hyper-parameters must be read from the group rather
+        # than assumed, or an SGD/AdamW control arm would silently change
+        # semantics.
+        betas = group.get("betas")
+        eps = group.get("eps")
         for parameter in group["params"]:
             if parameter.grad is None:
                 continue
@@ -262,19 +296,40 @@ def step(model, optimizer) -> None:
             state = optimizer.state.setdefault(parameter, {})
             step_count = state.get("step", 0) + 1
             state["step"] = step_count
-            beta1, beta2 = group["betas"]
-            eps = group["eps"]
             lr = group["lr"]
-            weight_decay = group["weight_decay"]
+            weight_decay = group.get("weight_decay", 0.0)
+            # ``local_param`` is a view of the leaf parameter, so it carries
+            # requires_grad and cannot be updated in place. Compute the
+            # update out of graph and write it through a no_grad copy.
+            update = torch.zeros_like(local_param)
+            if betas is None:
+                # SGD (optionally with momentum): decay, then apply the gradient.
+                if weight_decay:
+                    update.add_(local_param, alpha=weight_decay)
+                update.add_(local_grad)
+                momentum = group.get("momentum", 0.0)
+                if momentum:
+                    buffer = state.get("momentum_buffer")
+                    if buffer is None:
+                        buffer = local_grad.detach().clone()
+                        state["momentum_buffer"] = buffer
+                    else:
+                        buffer.mul_(momentum).add_(local_grad)
+                    update.zero_()
+                    if weight_decay:
+                        update.add_(local_param, alpha=weight_decay)
+                    update.add_(buffer)
+                with torch.no_grad():
+                    local_param.add_(update, alpha=-lr)
+                continue
+            beta1, beta2 = betas
+            if eps is None:
+                raise ValueError("Adam-family optimizer must define eps")
             if "exp_avg" not in state:
                 state["exp_avg"] = torch.zeros_like(local_param)
                 state["exp_avg_sq"] = torch.zeros_like(local_param)
             exp_avg = state["exp_avg"]
             exp_avg_sq = state["exp_avg_sq"]
-            # ``local_param`` is a view of the leaf parameter, so it carries
-            # requires_grad and cannot be updated in place. Compute the
-            # update out of graph and write it through a no_grad copy.
-            update = torch.zeros_like(local_param)
             if weight_decay:
                 update.add_(local_param, alpha=weight_decay)
             exp_avg.mul_(beta1).add_(local_grad, alpha=1 - beta1)

@@ -10,8 +10,15 @@ from experiments.gpu.run import execute
 
 
 def test_paper_manifest_exact_count():
+    from experiments.gpu.profile import gpu_parallel_variants
     assert len(models()) == 12
-    assert sum(map(lambda m: len(variants(m)), models())) == 546
+    source = sum(len(variants(m)) - len(gpu_parallel_variants(m)) for m in models())
+    overlay = sum(len(gpu_parallel_variants(m)) for m in models())
+    # 471 retained Ascend inputs (546 on disk minus the 7 superseded launcher
+    # arms x 12 models) plus the CUDA-only parallel overlay.
+    assert source == 471
+    assert overlay == 123
+    assert sum(len(variants(m)) for m in models()) == 594
     assert variants("qwen2")[0] == "ancestor"
 
 

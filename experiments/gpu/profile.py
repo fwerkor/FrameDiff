@@ -66,6 +66,53 @@ SPECIAL_VARIANTS = {
     "parallel_data_parallel_2", "parallel_pipeline_parallel_2",
     "parallel_context_parallel_2", "parallel_expert_parallel_2",
 }
+
+# Original Ascend launcher mutations that the CUDA variant list supersedes.
+# Their source directories stay on disk untouched (historical results remain
+# reproducible), but the CUDA matrix uses the GPU_PARALLEL_VARIANTS arms so a
+# parallel mutation always produces a real topology change on eight devices.
+#   parallel_tp1            -> already TP=1, no topology change at all
+#   parallel_tp2 / tp4      -> gpu_parallel_tp2_dp4 / tp4_dp2 (explicit DP)
+#   parallel_data_parallel_2-> gpu_parallel_dp2 / dp4 / dp8
+#   parallel_pipeline_parallel_2 / context_parallel_2 -> gpu_parallel_pp2 / cp2
+SUPERSEDED_LAUNCHER_VARIANTS = {
+    "parallel_tp1", "parallel_tp2", "parallel_tp4",
+    "parallel_data_parallel_2", "parallel_pipeline_parallel_2",
+    "parallel_context_parallel_2", "parallel_expert_parallel_2",
+}
+
+# --- GPU-only variant overlay -------------------------------------------------
+# The Ascend source tree and its historical results stay untouched. The CUDA
+# campaign needs a parallel-mutation list that is meaningful on eight devices,
+# so these variants are synthesised at profile time and never written into
+# experiments/mutated_config/.
+#
+# Every entry keeps the *global* micro-batch constant: micro_batch_size scales
+# with DP so the effective global batch stays 8x the ancestor micro-batch. That
+# stops a parallel mutation from also changing the optimisation problem.
+#
+# ``(tp, pp, ep, cp)`` is the model-parallel decomposition; DP fills the rest of
+# the eight-device budget.
+GPU_PARALLEL_VARIANTS: dict[str, dict] = {
+    # Tensor parallelism alone, with the remaining devices on data parallelism.
+    "gpu_parallel_tp2_dp4": {"tp": 2, "pp": 1, "ep": 1, "cp": 1},
+    "gpu_parallel_tp4_dp2": {"tp": 4, "pp": 1, "ep": 1, "cp": 1},
+    "gpu_parallel_tp8_dp1": {"tp": 8, "pp": 1, "ep": 1, "cp": 1},
+    # Data parallelism controls: identical model, no tensor sharding.
+    "gpu_parallel_dp2": {"tp": 1, "pp": 1, "ep": 1, "cp": 1, "dp": 2},
+    "gpu_parallel_dp4": {"tp": 1, "pp": 1, "ep": 1, "cp": 1, "dp": 4},
+    "gpu_parallel_dp8": {"tp": 1, "pp": 1, "ep": 1, "cp": 1, "dp": 8},
+    # Megatron-Core model-parallel axes.
+    "gpu_parallel_pp2": {"tp": 1, "pp": 2, "ep": 1, "cp": 1},
+    "gpu_parallel_ep2": {"tp": 1, "pp": 1, "ep": 2, "cp": 1},
+    "gpu_parallel_cp2": {"tp": 1, "pp": 1, "ep": 1, "cp": 2},
+    # Sequence parallelism is only defined with a real tensor-parallel group, so
+    # it is toggled inside the same TP>1 topology as its control.
+    "gpu_parallel_tp2_dp4_sp": {"tp": 2, "pp": 1, "ep": 1, "cp": 1,
+                                 "sequence_parallel": True},
+    "gpu_parallel_tp4_dp2_sp": {"tp": 4, "pp": 1, "ep": 1, "cp": 1,
+                                 "sequence_parallel": True},
+}
 # The initial GPU pipeline supports these runtime operations as actual effects.
 RUNTIME_SUPPORTED = {
     "runtime_flash_attn_on",   # explicit native attention-kernel selection
@@ -141,11 +188,52 @@ def models() -> list[str]:
     return sorted(p.stem for p in MODEL_ROOT.glob("*.yaml"))
 
 def variants(model: str) -> list[str]:
+    """Variant names available for the CUDA campaign.
+
+    The Ascend source tree is authoritative and is never modified. On top of it
+    the CUDA campaign exposes its own parallel-topology variants, which are
+    generated at profile time (see ``GPU_PARALLEL_VARIANTS``).
+    """
+    root = VARIANT_ROOT / model
+    if not root.is_dir():
+        raise ValueError("unknown model: " + root.name)
+    dirs = sorted(p.name for p in root.iterdir()
+                  if p.is_dir() and (p / "mutating.json").is_file())
+    source = [
+        p for p in dirs
+        if p == "ancestor" or p not in SUPERSEDED_LAUNCHER_VARIANTS
+    ]
+    source = (["ancestor"] if "ancestor" in source else []) + [p for p in source if p != "ancestor"]
+    return source + gpu_parallel_variants(model)
+
+
+def source_variants(model: str) -> list[str]:
+    """Every prepared input directory in the Ascend source tree, unmodified."""
     root = VARIANT_ROOT / model
     if not root.is_dir():
         raise ValueError("unknown model: " + model)
-    dirs = sorted(p.name for p in root.iterdir() if p.is_dir() and (p / "mutating.json").is_file())
+    dirs = sorted(p.name for p in root.iterdir()
+                  if p.is_dir() and (p / "mutating.json").is_file())
     return (["ancestor"] if "ancestor" in dirs else []) + [p for p in dirs if p != "ancestor"]
+
+
+def gpu_parallel_variants(model: str) -> list[str]:
+    """CUDA-only parallel mutations that are meaningful on eight devices.
+
+    The Ascend list contains ``parallel_tp1`` (which is a no-op when the
+    baseline is already TP=1) and no TP=8 arm. These replace it.
+    """
+    family = FAMILY.get(model)
+    order = [
+        "gpu_parallel_dp2", "gpu_parallel_dp4", "gpu_parallel_dp8",
+        "gpu_parallel_tp2_dp4", "gpu_parallel_tp4_dp2", "gpu_parallel_tp8_dp1",
+        "gpu_parallel_tp2_dp4_sp", "gpu_parallel_tp4_dp2_sp",
+    ]
+    # Pipeline/context/expert parallelism are Megatron-Core schedules.
+    megatron = ["gpu_parallel_pp2", "gpu_parallel_cp2"]
+    if family in ("mixtral", "deepseek_v3", "grok1"):
+        megatron.append("gpu_parallel_ep2")
+    return order + megatron
 
 def _mapping(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
@@ -338,6 +426,25 @@ def _source_config(path: Path) -> dict:
 
 @lru_cache(maxsize=1024)
 def _parse_mutation(model: str, variant: str) -> tuple[dict, dict, Path, Path]:
+    if variant in GPU_PARALLEL_VARIANTS:
+        # Synthetic CUDA-only variant: it is derived from the ancestor from the
+        # working tree, so it keeps the ancestor's config and only changes the
+        # distributed topology. Nothing is written into the Ascend source tree.
+        directory = VARIANT_ROOT / model / "ancestor"
+        yaml_path = directory / "mutated_config.yaml"
+        json_path = directory / "mutating.json"
+        if not yaml_path.exists() or not json_path.exists():
+            raise ValueError("missing ancestor input for " + model)
+        mutation = {
+            "variant_name": variant,
+            "scope": "launcher",
+            "category": "parallel_strategy",
+            "mutation": {"key": "parallel_topology", "before": None,
+                         "after": dict(GPU_PARALLEL_VARIANTS[variant])},
+            "runtime_overrides": {"launcher": dict(GPU_PARALLEL_VARIANTS[variant])},
+            "gpu_only": True,
+        }
+        return _source_config(yaml_path), mutation, yaml_path, json_path
     directory = VARIANT_ROOT / model / variant
     yaml_path, json_path = directory / "mutated_config.yaml", directory / "mutating.json"
     if not yaml_path.exists() or not json_path.exists():
@@ -364,20 +471,6 @@ def _changed_config_fields(model: str, ancestor: dict, current: dict) -> set[str
     for before, after in ((bc, cc), (be, ce), (bf, cf), (bb, cb)):
         fields.update(k for k in before.keys() | after.keys() if before.get(k) != after.get(k) and k != "config")
     return fields
-
-def _experimental_tp(launcher: dict) -> int:
-    """Tensor-parallel degree requested by an explicit parallel mutation.
-
-    The original Ascend launcher defaults TP to the visible device count. On
-    the four CUDA stacks only Megatron-Core and the DTensor/AutoTP paths can
-    honour that, and a TP-sharded run changes the arithmetic decomposition.
-    Ordinary configurations therefore default to no tensor parallelism and use
-    the bit-exact FSDP path instead; only an explicit launcher mutation sets TP.
-    """
-    if "TARGET_TENSOR_PARALLEL_SIZE" in launcher:
-        return int(launcher["TARGET_TENSOR_PARALLEL_SIZE"])
-    return 1
-
 
 # Frameworks with a qualified fully-sharded data-parallel path. FSDP keeps the
 # exact same arithmetic as a single device (all-gather full weights, identical
@@ -442,7 +535,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                     "MLA projection fields are not mapped for this architecture"
                 )
         if scope == "launcher":
-            if variant not in SPECIAL_VARIANTS:
+            if variant not in SPECIAL_VARIANTS and variant not in GPU_PARALLEL_VARIANTS:
                 unsupported.append("unmapped launcher mutation: " + variant)
             elif variant in ("parallel_tp2", "parallel_tp4") and framework not in TP_FRAMEWORKS:
                 unsupported.append("tensor parallelism has no implementation in " + framework)
@@ -604,24 +697,43 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     if variant == "precision_fp16_on":
         precision = "fp16"
     topo = _mapping(_mapping(mutation.get("runtime_overrides")).get("launcher"))
-    tp = _experimental_tp(topo)
-    pp = int(topo.get("TARGET_PIPELINE_PARALLEL_SIZE", 1))
-    ep = int(topo.get("TARGET_EXPERT_PARALLEL_SIZE", 1))
-    cp = int(topo.get("TARGET_CONTEXT_PARALLEL_SIZE", 1))
+    # GPU-only parallel variants carry short keys (tp/pp/ep/cp/dp); original
+    # Ascend launcher overrides carry TARGET_* names. Accept both.
+    def _axis(short: str, long: str) -> int:
+        return int(topo.get(short, topo.get(long, 1)) or 1)
+
+    tp = _axis("tp", "TARGET_TENSOR_PARALLEL_SIZE")
+    pp = _axis("pp", "TARGET_PIPELINE_PARALLEL_SIZE")
+    ep = _axis("ep", "TARGET_EXPERT_PARALLEL_SIZE")
+    cp = _axis("cp", "TARGET_CONTEXT_PARALLEL_SIZE")
     model_parallel = tp * pp * ep * cp
-    if variant == "parallel_data_parallel_2":
-        dp = 2
+    if "dp" in topo:
+        # Explicit data-parallel control arm: keep the requested DP and do not
+        # silently expand it to fill the budget.
+        dp = int(topo["dp"])
     elif model_parallel > 1:
-        # An explicit model-parallel mutation keeps the eight-device budget
-        # and spends whatever is left on data parallelism.
+        # An explicit model-parallel mutation keeps the eight-device budget and
+        # spends whatever is left on data parallelism.
         dp = max(1, CAMPAIGN_DEVICES // model_parallel)
     else:
         # Ordinary configurations run fully sharded data parallel across the
         # whole device budget. FSDP is arithmetic-identical to one device.
         dp = CAMPAIGN_DEVICES
     world_size = model_parallel * dp
+    # Control the effective global batch: the ancestor micro-batch is the
+    # per-device value, and DP multiplies it. A parallel mutation must not also
+    # change the optimisation problem it is supposed to isolate.
+    ancestor_micro = int(x.get("micro_batch_size", 1) or 1)
+    micro_batch_size = max(1, ancestor_micro)
     parallel_mode = "tensor" if tp > 1 else ("pipeline" if pp > 1 else (
         "expert" if ep > 1 else ("context" if cp > 1 else "fsdp")))
+    # Sequence parallelism is only defined together with tensor parallelism.
+    sequence_parallel = bool(topo.get("sequence_parallel", False))
+    if sequence_parallel and tp <= 1:
+        unsupported.append(
+            "NO_OP: sequence parallelism requires a tensor-parallel group and "
+            "this variant is TP=1"
+        )
     if tp > 1 and framework not in TP_FRAMEWORKS:
         unsupported.append(
             "explicit TP=%d requested but %s has no implemented tensor-sharded "
@@ -724,7 +836,9 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             "moe_router_load_balancing_type": str(c.get("moe_router_load_balancing_type") or "aux_loss"),
             "moe_aux_loss_coeff": float(c.get("moe_aux_loss_coeff") or 0),
         },
-        "training": {"micro_batch_size": int(x.get("micro_batch_size", 1)), "learning_rate": float(x.get("lr", 1e-4)),
+        "training": {"micro_batch_size": micro_batch_size,
+                     "global_batch_size": micro_batch_size * dp,
+                     "learning_rate": float(x.get("lr", 1e-4)),
                      "weight_decay": float(x.get("weight_decay", 0.1)),
                      "adam_beta1": float(x.get("adam_beta1", 0.9)),
                      "adam_beta2": float(x.get("adam_beta2", 0.999)),
@@ -732,6 +846,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                      "precision": precision},
         "parallel": {"tp": tp, "pp": pp, "ep": ep, "cp": cp, "dp": dp,
                      "world_size": world_size, "mode": parallel_mode,
+                     "sequence_parallel": sequence_parallel,
                      "fsdp": parallel_mode == "fsdp" and dp > 1},
         "unsupported": unsupported,
     }

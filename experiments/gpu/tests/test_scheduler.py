@@ -15,7 +15,7 @@ def _tasks():
         selected_models=["qwen2"],
         frameworks=["pytorch-native", "megatron-core"],
         all_variants=False,
-        requested_variants=["parallel_tp2", "train_lr_1e_3"],
+        requested_variants=["gpu_parallel_tp2_dp4", "train_lr_1e_3"],
         scale="smoke",
         steps=1,
         seed=43,
@@ -32,7 +32,7 @@ def test_dependency_in_manifest_and_actual_parallel_resource():
     # parallelism, and only Megatron-Core implements it.
     anc = [t for t in tasks if t.variant == "ancestor"]
     assert all(t.gpus_needed == 8 for t in anc)
-    tp = [t for t in tasks if t.variant == "parallel_tp2"]
+    tp = [t for t in tasks if t.variant == "gpu_parallel_tp2_dp4"]
     assert len(tp) == 2
     assert any(not t.unsupported for t in tp if t.framework == "megatron-core")
     # Tensor parallelism is implemented for every stack, so both TP tasks are
@@ -43,7 +43,7 @@ def test_dependency_in_manifest_and_actual_parallel_resource():
 
 def test_planning_is_hardware_free_and_persists_legacy_output_contract(tmp_path):
     result = run_campaign(
-        _tasks(), gpu_ids=[0, 1], workers=2,
+        _tasks(), gpu_ids=list(range(8)), workers=2,
         root=tmp_path / "output", records=tmp_path / "records",
         scale="smoke", steps=1, seed=43, epsilon=1e-5,
         trace_components=False, timeout=60, framework_env={},

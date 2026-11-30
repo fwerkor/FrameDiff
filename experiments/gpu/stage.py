@@ -346,6 +346,68 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         model = build_hf_model(p)
     model.train()
     initial_state_alignment = "seed-identical"
+
+    def _materialize_state() -> dict:
+        """Collect a full, non-sharded state dict regardless of the topology.
+
+        Under FSDP/DTensor/Megatron sharding a plain ``state_dict()`` returns
+        this rank's *local* shard. Writing that out and loading it elsewhere
+        would silently install one rank's slice as if it were the whole model,
+        so materialise the full tensors first.
+        """
+        from torch.distributed.tensor import DTensor
+        try:
+            from torch.distributed.fsdp import FullyShardedDataParallel as _FSDP
+        except Exception:  # pragma: no cover - older/newer torch layouts
+            _FSDP = None
+        target = model
+        # Megatron wraps the model; its state lives on .module.
+        if hasattr(target, "module") and not hasattr(target, "config"):
+            target = target.module
+        raw = target.state_dict()
+        if _FSDP is not None and isinstance(target, _FSDP):
+            from torch.distributed.fsdp import StateDictType, FullStateDictConfig
+            cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+            with _FSDP.state_dict_type(target, StateDictType.FULL_STATE_DICT, cfg):
+                return target.state_dict()
+        out = {}
+        for key, value in raw.items():
+            if isinstance(value, DTensor):
+                out[key] = value.full_tensor().detach().cpu()
+            elif torch.is_tensor(value):
+                out[key] = value.detach().cpu().clone()
+            else:
+                out[key] = value
+        return out
+
+    def _load_state(state: dict) -> bool:
+        """Load a full state dict back into a possibly-sharded model."""
+        from torch.distributed.tensor import DTensor
+        target = model
+        if hasattr(target, "module") and not hasattr(target, "config"):
+            target = target.module
+        current = target.state_dict()
+        # A sharded model cannot accept full tensors directly; copy the local
+        # shard out of each full tensor instead.
+        if any(isinstance(v, DTensor) for v in current.values()):
+            with torch.no_grad():
+                for key, tensor in current.items():
+                    full = state.get(key)
+                    if full is None:
+                        return False
+                    if isinstance(tensor, DTensor):
+                        local = tensor.to_local()
+                        shard = DTensor.from_local(
+                            local, device_mesh=tensor.device_mesh,
+                            placements=tensor.placements,
+                        )
+                        local.copy_(shard.from_full_tensor(full.to(local.device)).to_local())
+                    else:
+                        tensor.copy_(full.to(tensor.device))
+            return True
+        target.load_state_dict(state, strict=True)
+        return True
+
     # For the ancestor, share the native model initialization only within
     # the same stack; different frameworks have different state_dict keys.
     if p["variant_name"] == "ancestor" and phase == "baseline" and rank == 0:
@@ -353,7 +415,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         # Write to a temporary path and rename, so a rank that reaches the load
         # below can never observe a half-written checkpoint.
         staging = shared_path.with_suffix(shared_path.suffix + ".tmp")
-        torch.save({k: (v.detach().cpu().clone() if torch.is_tensor(v) else v) for k, v in model.state_dict().items()}, staging)
+        torch.save(_materialize_state(), staging)
         os.replace(staging, shared_path)
     # Every rank must observe the completed write before any of them loads it.
     if dist.is_initialized():
@@ -363,9 +425,11 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     elif shared_path.exists():
         state = torch.load(shared_path, map_location="cpu", weights_only=True)
         try:
-            model.load_state_dict(state, strict=True)
-            initial_state_alignment = "shared-ancestor"
-        except RuntimeError:
+            if _load_state(state):
+                initial_state_alignment = "shared-ancestor"
+            else:
+                initial_state_alignment = "seed-initialized-structure-changed"
+        except (RuntimeError, KeyError):
             initial_state_alignment = "seed-initialized-structure-changed"
     else:
         initial_state_alignment = "seed-initialized-no-shared-weight"
@@ -399,6 +463,9 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                 has_moe=bool(p["moe"]["num_experts"]),
             )
             tp_module = tensor_parallel
+            # DP replicas must start from identical weights; only rank 0 of each
+            # TP group owns the authoritative initialisation.
+            tp_module.broadcast_parameters(model)
             optimizer = make_optimizer(model)
         elif use_fsdp:
             from torch.distributed.fsdp import fully_shard
@@ -454,10 +521,19 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             # DeepSpeed AutoTP performs the tensor sharding itself.
             ds["tensor_parallel"] = {"autotp_size": parallel["tp"]}
             # AutoTP requires a torch Adam implementation in this build; the
-            # fused CUDA op needs ninja at import time.
-            ds["optimizer"] = {"type": "Adam",
-                              "params": {"lr": training["learning_rate"],
-                                         "torch_adam": True}}
+            # fused CUDA op needs ninja at import time. Every AdamW setting must
+            # be forwarded explicitly, or the TP arm would silently train with
+            # different optimizer semantics than its FSDP control.
+            ds["optimizer"] = {
+                "type": "Adam",
+                "params": {
+                    "lr": training["learning_rate"],
+                    "weight_decay": training["weight_decay"],
+                    "betas": [training["adam_beta1"], training["adam_beta2"]],
+                    "eps": training["adam_eps"],
+                    "torch_adam": True,
+                },
+            }
             model, optimizer, _, _ = deepspeed.initialize(model=model, config=ds)
         else:
             optimizer = make_optimizer(model)
@@ -467,37 +543,99 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             )
         backward, optimizer_step = model.backward, model.step
     elif framework == "transformers-accelerate":
+        from accelerate import Accelerator
+        # Accelerate needs a live process group; it does not create one when
+        # only torchrun env vars are present.
+        if world_size > 1 and not dist.is_initialized():
+            dist.init_process_group("nccl")
+        model = model.to(device)
         if use_tp:
-            # Accelerate has no tensor-parallel primitive of its own; the
-            # sharding comes from torch DTensor, and Accelerate keeps driving
-            # the backward/step loop.
+            # Accelerate has no tensor-parallel primitive: it only forwards a
+            # DeepSpeed autotp_size. The sharding therefore comes from torch
+            # DTensor, but Accelerate still owns the training loop, autocast
+            # and (for the remaining devices) FSDP wrapping.
             from . import tensor_parallel
-            model = model.to(device)
             model = tensor_parallel.shard(
                 model, p["family"], parallel["tp"],
                 has_moe=bool(p["moe"]["num_experts"]),
             )
             tp_module = tensor_parallel
-            optimizer = make_optimizer(model)
-            def _tp_backward(loss):
-                loss.backward()
+            tp_module.broadcast_parameters(model)
+        accelerator = Accelerator(
+            mixed_precision="no" if p["training"]["precision"] == "fp32"
+            else p["training"]["precision"],
+        )
+        optimizer = make_optimizer(model)
+        if use_tp:
+            # Wrapping a DTensor model in Accelerate's FSDP would shard it
+            # twice; keep the DTensor shards and let Accelerate drive the loop.
+            backward = accelerator.backward
             def _tp_step():
                 tp_module.allreduce_grads(model)
                 tp_module.step(model, optimizer)
-            backward, optimizer_step = _tp_backward, _tp_step
+            optimizer_step = _tp_step
         else:
-            from accelerate import Accelerator
-            # Accelerate's multi-GPU=DDP path needs a live process group; it
-            # does not create one when only torchrun env vars are present.
-            if world_size > 1 and not dist.is_initialized():
-                dist.init_process_group("nccl")
-            accelerator = Accelerator(mixed_precision="no" if p["training"]["precision"] == "fp32" else p["training"]["precision"])
+            # Ordinary configurations must genuinely use fully sharded data
+            # parallelism, not plain DDP. Accelerate only enters its FSDP path
+            # when an FSDP plugin is supplied, so build one explicitly.
+            from accelerate import Accelerator, FullyShardedDataParallelPlugin
+            if use_fsdp:
+                fsdp_plugin = FullyShardedDataParallelPlugin(
+                    fsdp_version=2,
+                    sharding_strategy="FULL_SHARD",
+                    auto_wrap_policy="transformer_based_wrap",
+                    use_orig_params=True,
+                    # FSDP2 rejects the None default.
+                    reshard_after_forward=True,
+                )
+            else:
+                fsdp_plugin = None
+            if fsdp_plugin is not None:
+                accelerator = Accelerator(
+                    mixed_precision="no" if p["training"]["precision"] == "fp32"
+                    else p["training"]["precision"],
+                    fsdp_plugin=fsdp_plugin,
+                )
+            else:
+                accelerator = Accelerator(
+                    mixed_precision="no" if p["training"]["precision"] == "fp32"
+                    else p["training"]["precision"],
+                )
             optimizer = make_optimizer(model)
             model, optimizer = accelerator.prepare(model, optimizer)
             backward, optimizer_step = accelerator.backward, optimizer.step
             device = accelerator.device
     elif framework == "megatron-core":
-        optimizer = make_optimizer(model)
+        # A plain torch optimizer over Megatron parameters replicates the whole
+        # optimizer state on every DP rank, which is *not* the sharded data
+        # parallelism this stack advertises. Use Megatron's own DDP wrapper and
+        # distributed optimizer so parameter/gradient/optimizer state are
+        # really sharded across the data-parallel group.
+        from megatron.core.distributed import (DistributedDataParallel as MegatronDDP,
+                                               DistributedDataParallelConfig)
+        from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+        ddp_config = DistributedDataParallelConfig(
+            use_distributed_optimizer=parallel["dp"] > 1,
+            grad_reduce_in_fp32=bool(p["training"]["precision"] == "fp32"),
+        )
+        model.ddp_config = ddp_config
+        model = MegatronDDP(model.config, ddp_config, model)
+        precision_name = p["training"]["precision"]
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="adam",
+                lr=training["learning_rate"],
+                weight_decay=training["weight_decay"],
+                adam_beta1=training["adam_beta1"],
+                adam_beta2=training["adam_beta2"],
+                adam_eps=training["adam_eps"],
+                use_distributed_optimizer=parallel["dp"] > 1,
+                bf16=precision_name == "bf16",
+                fp16=precision_name == "fp16",
+                params_dtype=_dtype(torch, precision_name),
+            ),
+            [model],
+        )
         backward, optimizer_step = lambda loss: loss.backward(), optimizer.step
     else:
         raise ValueError("unsupported framework " + framework)
@@ -515,6 +653,42 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         # hardware support it. A requested flag is not evidence of use.
         if p["training"]["precision"] == "fp32":
             raise RuntimeError("flash-attention execution needs fp16 or bf16 in this binding")
+        # Pin the CUDA flash backend for every attention call instead of merely
+        # asserting that it would be allowed. The context is entered around the
+        # forward pass below so it covers the real kernel dispatch.
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        def _flash_context():
+            return sdpa_kernel([SDPBackend.FLASH_ATTENTION])
+        attention_context = _flash_context
+    else:
+        attention_context = None
+    if p["variant_name"] == "runtime_softmax_fp32_on":
+        # Attention-softmax-in-fp32 has no config surface in HF, so it has to be
+        # a real numerical change: wrap F.scaled_dot_product_attention so the
+        # softmax itself is evaluated in float32 and cast back afterwards.
+        import torch.nn.functional as _F
+        prior_sdpa = _F.scaled_dot_product_attention
+
+        def _fp32_softmax_sdpa(query, key, value, *args, **kwargs):
+            scale = 1.0 / (query.shape[-1] ** 0.5)
+            scores = torch.matmul(query.float(), key.float().transpose(-2, -1)) * scale
+            mask = kwargs.get("attn_mask")
+            if len(args) >= 1 and args[0] is not None:
+                mask = args[0]
+            if mask is not None:
+                scores = scores + mask.float()
+            if kwargs.get("is_causal") or (len(args) >= 2 and args[1]):
+                length = scores.shape[-1]
+                causal = torch.ones(length, length, dtype=torch.bool, device=scores.device).triu(1)
+                scores = scores.masked_fill(causal, float("-inf"))
+            weights = torch.softmax(scores, dim=-1).to(value.dtype)
+            return torch.matmul(weights, value)
+
+        _F.scaled_dot_product_attention = _fp32_softmax_sdpa
+        attention_softmax_patch = prior_sdpa
+    else:
+        attention_softmax_patch = None
 
     eps = float(p["perturb_eps"]) if phase == "perturb" else 0.0
     component_samples = {}
@@ -549,9 +723,17 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     for step in range(p["steps"]):
         component_samples.clear()
         generator = torch.Generator(device=device)
+        # Data-parallel replicas must see different batches, while every rank
+        # inside one tensor-parallel group must see the *same* batch: TP ranks
+        # cooperate on a single forward pass, so divergent tokens would make the
+        # group compute a different example on each shard. Derive the sample id
+        # from the DP coordinate, never from the global rank.
         if framework == "megatron-core":
             from megatron.core import parallel_state
             sample_rank = parallel_state.get_data_parallel_rank()
+        elif parallel.get("mode") == "tensor" or parallel.get("tp", 1) > 1:
+            tp = max(1, int(parallel.get("tp", 1)))
+            sample_rank = rank // tp
         else:
             sample_rank = rank
         generator.manual_seed(p["seed"] + step * 997 + sample_rank)
@@ -590,7 +772,8 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             precision = p["training"]["precision"]
             native_amp = framework == "pytorch-native" and precision in ("fp16", "bf16")
             context = torch.autocast("cuda", dtype=_dtype(torch, precision)) if native_amp else nullcontext()
-            with context:
+            attention_ctx = attention_context() if attention_context else nullcontext()
+            with context, attention_ctx:
                 if eps:
                     embeds = inner.get_input_embeddings()(tokens) + eps
                     outputs = model(inputs_embeds=embeds, labels=labels, use_cache=False)
@@ -628,15 +811,27 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         elapsed = time.perf_counter() - t0
         if rank == 0:
             if p.get("trace_components"):
-                component_trace_index.append(_save_component_trace(
-                    component_samples, stage_output=stage_output, stage_records=stage_records,
-                    phase=phase, step=step, profile=p
-                ))
-                native_component_samples.append({
-                    "step": step,
-                    "tensors": {key: value.detach().cpu().clone()
-                                for key, value in component_samples.items()},
-                })
+                # Step 0 keeps the full component tensors so RQ1/RQ2 diffs can be
+                # computed; later steps only record lightweight metrics. Saving
+                # every component again on every step multiplied both the output
+                # and records trees by the step count for no analytical gain.
+                if step == 0:
+                    component_trace_index.append(_save_component_trace(
+                        component_samples, stage_output=stage_output, stage_records=stage_records,
+                        phase=phase, step=step, profile=p
+                    ))
+                    native_component_samples.append({
+                        "step": step,
+                        "tensors": {key: value.detach().cpu().clone()
+                                    for key, value in component_samples.items()},
+                    })
+                else:
+                    component_trace_index.append({
+                        "step": step,
+                        "components": sorted(component_samples),
+                        "component_metrics_count": 0,
+                        "tensors_saved": False,
+                    })
             records.append({
                 "step": step, "loss": float(loss_metric.item()),
                 "grad_max": grad_max, "elapsed_seconds": round(elapsed, 6),
@@ -650,6 +845,11 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         hook.remove()
     for component_hook in component_hooks:
         component_hook.remove()
+    if attention_softmax_patch is not None:
+        # Restore the stock dispatch so the patch cannot leak into another
+        # stage in the same worker process.
+        import torch.nn.functional as _F
+        _F.scaled_dot_product_attention = attention_softmax_patch
     total = time.perf_counter() - start
     if rank == 0:
         from .stage_artifacts import write_stage_artifacts

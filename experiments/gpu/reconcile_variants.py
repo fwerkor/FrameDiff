@@ -10,13 +10,20 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from .profile import _parse_mutation, _source_hashes, models, variants
+from .profile import (_parse_mutation, _source_hashes, models, source_variants,
+                      variants)
 
 
 def audit_source_variants() -> dict:
+    """Audit the *Ascend* input tree only.
+
+    The CUDA matrix replaces some launcher arms with its own parallel overlay;
+    those synthetic variants have no generated directory and must not be counted
+    as prepared source inputs.
+    """
     items = []
     for model in models():
-        for variant in variants(model):
+        for variant in source_variants(model):
             data, metadata, config_path, metadata_path = _parse_mutation(model, variant)
             if metadata.get("variant_name") != variant:
                 raise ValueError("mismatched variant name: " + str(metadata_path))

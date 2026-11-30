@@ -257,6 +257,38 @@ def _check_gpus(gpu_ids: list[int]):
         )
 
 
+def archive_finished_root(root: Path, *, keep_component_tensors: bool = False) -> dict:
+    """Pack a completed campaign root into a portable archive.
+
+    The Ascend result layout stays exactly as written; the archive is a single
+    compressed bundle alongside it so a long campaign does not accumulate
+    per-run tensors on the working volume indefinitely.
+    """
+    import shutil
+    import tarfile
+
+    root = Path(root)
+    if not root.is_dir():
+        raise ValueError("archive source is not a directory: " + str(root))
+    archive = root.parent / (root.name + ".tar.gz")
+    skip_component_dirs = not keep_component_tensors
+    with tarfile.open(archive, "w:gz") as handle:
+        for path in sorted(root.rglob("*")):
+            if path.is_dir():
+                continue
+            relative = path.relative_to(root)
+            if skip_component_dirs and "rq1_diff" in relative.parts:
+                # Component tensors dominate the size and are only needed while
+                # RQ1/RQ2 diffs are being computed.
+                continue
+            handle.add(path, arcname=str(relative))
+    return {
+        "archive": str(archive),
+        "bytes": archive.stat().st_size,
+        "component_tensors_included": keep_component_tensors,
+    }
+
+
 def _check_preflight(root: Path, manifest: dict, *, skip_cpu_preflight: bool):
     if skip_cpu_preflight or not any(
         j["framework"] in ("pytorch-native", "deepspeed", "transformers-accelerate")
@@ -359,8 +391,16 @@ def main(argv: list[str] | None = None) -> int:
             environment_versions = _check_frameworks(manifest, frameworks)
             _check_gpus(manifest["gpu_ids"])
             free = shutil.disk_usage(root).free
-            if manifest["scale"] == "paper" and free < 20 * 1024 ** 3:
-                raise RuntimeError("fewer than 20 GiB free at " + str(root))
+            # Require headroom for the frozen plan rather than a flat constant,
+            # so a large matrix cannot fill the volume halfway through.
+            needed = int(manifest.get("estimated_output_bytes", 0))
+            required = max(20 * 1024 ** 3, int(needed * 1.25))
+            if free < required:
+                raise RuntimeError(
+                    "insufficient free space at %s: %.1f GiB free, plan needs about "
+                    "%.1f GiB (estimated output plus headroom)"
+                    % (root, free / 1024 ** 3, required / 1024 ** 3)
+                )
             _check_preflight(root, manifest, skip_cpu_preflight=args.skip_cpu_preflight)
             # A competing workload may have started while CPU preflight ran.
             _check_gpus(manifest["gpu_ids"])

@@ -19,9 +19,19 @@ def subset():
 
 
 def test_prepared_source_count_includes_ancestor_not_four_frameworks():
+    from experiments.gpu.profile import gpu_parallel_variants
     assert len(models()) == 12
-    assert sum(len(variants(m)) for m in models()) == 546
-    assert sum(len(variants(m)) - 1 for m in models()) == 534
+    # The Ascend source tree still holds 546 prepared inputs; the CUDA matrix
+    # keeps 471 of them and replaces the 7 superseded launcher arms with its own
+    # parallel overlay tuned for eight devices.
+    raw = 0
+    from experiments.gpu.profile import VARIANT_ROOT
+    for model in models():
+        raw += sum(1 for p in (VARIANT_ROOT / model).iterdir()
+                   if p.is_dir() and (p / "mutating.json").is_file())
+    assert raw == 546
+    assert sum(len(variants(m)) for m in models()) == 594
+    assert sum(len(gpu_parallel_variants(m)) for m in models()) == 123
 
 
 def test_frozen_manifest_has_no_started_experiments():
