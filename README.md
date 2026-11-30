@@ -15,7 +15,7 @@ Start the four-stack full-network experiment plan with one command
 from the repository root (on a machine with the four framework packages and
 exclusive access to the requested NVIDIA GPUs):
 
-    DS_BUILD_OPS=0 python -m experiments.gpu.campaign --root /large-disk/framegpu-full --gpus 0,1,2,3,4,5,6,7 --workers 2 --steps 2 --trace-components
+    DS_BUILD_OPS=0 python -m experiments.gpu.campaign --root /large-disk/framegpu-full --gpus 0,1,2,3,4,5,6,7 --steps 2 --trace-components
 
 Append --dry-run to prepare and validate the entire 2,184-job manifest
 without using GPUs. Repeating the same command resumes completed stages.
