@@ -28,8 +28,9 @@ including ancestors), audits the source-tree mutation count, verifies all
 four native Python environments, refuses occupied GPUs, runs the CPU
 constructor preflight, schedules ancestor-before-variant baseline and
 perturbation training, then produces status/analysis reports. The --root
-directory contains plan/, output/ and records/, and can be reused by
-repeating the identical command to resume interrupted training. Code,
+directory contains the same output/ and records/ trees as Ascend.
+Frozen plans, environment locks and preflight reports live under records/plan/.
+Repeating the identical command resumes interrupted training. Code,
 input or frozen-parameter changes require a new root, so old results cannot
 be silently mixed. Concurrent launches into one root are prevented by a lock.
 
@@ -90,34 +91,62 @@ For TP=2/4, launchable `megatron-core` stages use real NCCL process groups and
 reserve as many local GPUs as the requested topology. Running a single process
 with a pretend TP setting is prohibited.
 
-## Output contract: identical directory levels to original artifact
+## Output contract: the original Ascend full-network layout
 
-```text
-experiments/fullnet/
-├── output/
-│   ├── qwen2/
-│   │   ├── shared_weight.pytorch-native.pth
-│   │   └── ancestor/
-│   │       ├── pytorch-native-baseline/sampled_output.pt
-│   │       ├── pytorch-native-preturb/sampled_output.pt
-│   │       ├── deepspeed-baseline/sampled_output.pt
-│   │       ├── deepspeed-preturb/sampled_output.pt
-│   │       ├── megatron-core-baseline/sampled_output.pt
-│   │       └── transformers-accelerate-baseline/sampled_output.pt
-└── records/
-    ├── qwen2/ancestor/<framework>-<baseline|preturb>/
-    │   ├── config.json
-    │   ├── mutating.json
-    │   ├── mutated_config.yaml
-    │   ├── runtime.log
-    │   ├── status.json
-    │   ├── step.csv
-    │   ├── result.csv
-    │   └── trace_index.json
-    └── analysis/
-        ├── data/summary.json
-        └── summary.md
-```
+The single-command CUDA campaign uses only output/ and records/ at its
+result root. Four backend names replace the old pta/msa training names;
+the model/variant/training directory levels are otherwise unchanged:
+
+    <run-root>/
+    ├── output/
+    │   └── qwen2/
+    │       ├── shared_weight.pytorch-native.pth
+    │       ├── shared_weight.megatron-core.pth
+    │       └── ancestor/
+    │           ├── pytorch-native-baseline/final_output.pt
+    │           ├── pytorch-native-preturb/final_output.pt
+    │           ├── deepspeed-baseline/final_output.pt
+    │           ├── deepspeed-preturb/final_output.pt
+    │           ├── megatron-core-baseline/final_output.pt
+    │           ├── megatron-core-preturb/final_output.pt
+    │           ├── transformers-accelerate-baseline/final_output.pt
+    │           └── transformers-accelerate-preturb/final_output.pt
+    └── records/
+        ├── qwen2/
+        │   └── ancestor/
+        │       ├── status.json
+        │       └── <framework>-baseline/
+        │           ├── config.json
+        │           ├── mutating.json
+        │           ├── mutated_config.yaml
+        │           ├── run.sh
+        │           ├── runtime.log
+        │           ├── execution.csv
+        │           ├── training_log.csv
+        │           ├── trace_index.jsonl
+        │           ├── runtime_environment.json
+        │           └── status.json
+        ├── analysis/
+        │   ├── data/summary.json
+        │   ├── summary.md
+        │   └── report.html
+        └── plan/
+            └── manifest.json
+
+As with Ascend, output/ holds actual tensors; records/ holds logs,
+training/execution CSVs, source configurations, trace index, model-variant
+status and analysis. final_output.pt is recognized by the original
+full-network result validator; execution.csv and training_log.csv contain
+the original Iteration and Loss columns, plus CUDA measurements.
+Additional traced components, if requested, are stored in their stage's
+output/ directory and indexed in trace_index.jsonl.
+
+Necessary differences: each framework has a distinct native weight layout
+and therefore its own shared_weight.<framework>.pth. Megatron samples
+loss probes rather than a full logits tensor; this is explicitly marked
+in trace_index.jsonl. Tensor data unavailable from a framework are never
+fabricated. Old completed CUDA sampled_output.pt/step.csv/result.csv stages
+remain resumable, but new runs only write unified filenames.
 
 Original `pta-baseline` / `msa-baseline` and their files are not modified.
 CUDA operator-level RQ1/RQ2 uses the original 47-operator PyTorch registry and
@@ -343,8 +372,8 @@ Megatron validation or full numerical CUDA runs. On 2026-11-18,
 forward/finite-loss preflight. Runtime evidence on unist1:
 `/workspace/FrameDiff-CPU-full-preflight/results.json`.
 
-All GPU stages require real `runtime_environment.json`, `step.csv`,
-`result.csv`, `trace_index.json` and `sampled_output.pt` before
+All new GPU stages require runtime_environment.json, training_log.csv,
+execution.csv, trace_index.jsonl and final_output.pt before
 a PASS or resume can be accepted. The frozen manifest has both
 per-task and manifest-wide SHA-256 checks.
 

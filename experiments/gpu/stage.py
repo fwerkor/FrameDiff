@@ -458,6 +458,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
     start = time.perf_counter()
     m = p["model"]
     component_trace_index = []
+    native_component_samples = []
     for step in range(p["steps"]):
         component_samples.clear()
         generator = torch.Generator(device=device)
@@ -544,6 +545,11 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                     component_samples, stage_output=stage_output, stage_records=stage_records,
                     phase=phase, step=step, profile=p
                 ))
+                native_component_samples.append({
+                    "step": step,
+                    "tensors": {key: value.detach().cpu().clone()
+                                for key, value in component_samples.items()},
+                })
             records.append({
                 "step": step, "loss": float(loss_metric.item()),
                 "grad_max": grad_max, "elapsed_seconds": round(elapsed, 6),
@@ -559,12 +565,14 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         component_hook.remove()
     total = time.perf_counter() - start
     if rank == 0:
-        stage_output.mkdir(parents=True, exist_ok=True)
-        stage_records.mkdir(parents=True, exist_ok=True)
-        torch.save(sampled, stage_output / "sampled_output.pt")
-        _write_csv(stage_records / "step.csv", ["step", "loss", "grad_max", "elapsed_seconds", "peak_gpu_memory_bytes"], records)
-        _write_csv(stage_records / "result.csv", ["framework", "phase", "final_loss", "total_seconds", "steps", "initialization", "perturb_site"],
-                   [{"framework": framework, "phase": phase, "final_loss": records[-1]["loss"], "total_seconds": round(total, 6), "steps": len(records), "initialization": initial_state_alignment, "perturb_site": perturb_site if eps else "none"}])
+        from .stage_artifacts import write_stage_artifacts
+        write_stage_artifacts(
+            output=stage_output, records=stage_records, sampled=sampled,
+            steps=records, framework=framework, phase=phase,
+            total_seconds=total, initialization=initial_state_alignment,
+            perturb_site=perturb_site if eps else "none",
+            components=native_component_samples,
+        )
         # Persist the *actual* runtime versions and hardware used by each
         # training stage, not simply the intended framework's package names.
         import importlib.metadata
@@ -604,11 +612,6 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         }
         (stage_records / "runtime_environment.json").write_text(
             json.dumps(environment, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        (stage_records / "trace_index.json").write_text(
-            json.dumps({"sampled_output": str(stage_output / "sampled_output.pt"),
-                        "type": "logits-probe" if framework != "megatron-core" else "loss-probe",
-                        "full_weight_trace": False, "component_traces": component_trace_index}, indent=2) + "\n"
         )
     if dist.is_initialized():
         dist.barrier()

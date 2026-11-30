@@ -35,7 +35,10 @@ from .reconcile_variants import audit_source_variants, markdown as source_markdo
 def _single_launcher(root: Path):
     """Prevent two operators from scheduling the same frozen output tree."""
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".campaign.lock").open("a+", encoding="utf-8") as handle:
+    # Keep orchestration internals out of the public result root. The
+    # Ascend artifact exposes only output/ and records/ as sibling trees.
+    (root / "records").mkdir(parents=True, exist_ok=True)
+    with (root / "records" / ".campaign.lock").open("a+", encoding="utf-8") as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -118,7 +121,13 @@ def _requested(args: argparse.Namespace, selection: dict | None) -> dict:
 
 
 def _frozen_plan(root: Path, requested: dict) -> dict:
-    folder = root / "plan"
+    folder = root / "records" / "plan"
+    legacy = root / "plan"
+    if legacy.is_dir() and not folder.exists():
+        # Preserve an existing frozen source/seed contract on upgrade:
+        # never silently generate a fresh manifest for the same output root.
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        legacy.rename(folder)
     manifest_path = folder / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -255,7 +264,7 @@ def _check_preflight(root: Path, manifest: dict, *, skip_cpu_preflight: bool):
     ):
         print("CPU native HF constructor preflight not requested/applicable", flush=True)
         return
-    target = root / "plan" / "cpu_model_preflight.json"
+    target = root / "records" / "plan" / "cpu_model_preflight.json"
     if target.exists():
         old = json.loads(target.read_text(encoding="utf-8"))
         if old.get("manifest_sha256") == manifest["manifest_sha256"] and not old.get("failed", 1):
@@ -281,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="One command: audit -> freeze -> preflight -> GPU scheduler -> analysis -> resume"
     )
-    parser.add_argument("--root", type=Path, required=True, help="dedicated disk directory holding plan/, output/, records/")
+    parser.add_argument("--root", type=Path, required=True, help="experiment root, containing exactly output/ and records/")
     parser.add_argument("--models", default="all")
     parser.add_argument("--frameworks", default="all")
     parser.add_argument("--variants", default="", help="optional common variant names; omit for all original variants")
@@ -311,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
         requested = _requested(args, selection)
         with _single_launcher(root):
             manifest = _frozen_plan(root, requested)
-            options = root / "plan" / "runtime_options.json"
+            options = root / "records" / "plan" / "runtime_options.json"
             current_options = {"trace_components": args.trace_components}
             if options.exists():
                 if json.loads(options.read_text(encoding="utf-8")) != current_options:
@@ -355,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             _check_preflight(root, manifest, skip_cpu_preflight=args.skip_cpu_preflight)
             # A competing workload may have started while CPU preflight ran.
             _check_gpus(manifest["gpu_ids"])
-            environment_lock = root / "plan" / "environment_lock.json"
+            environment_lock = root / "records" / "plan" / "environment_lock.json"
             if environment_lock.exists():
                 if json.loads(environment_lock.read_text(encoding="utf-8")) != environment_versions:
                     raise RuntimeError(

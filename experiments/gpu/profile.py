@@ -74,7 +74,7 @@ def implementation_sha256() -> str:
                  "stage.py", "context_parallel.py", "run.py",
                  "scheduler.py", "manifest.py", "campaign.py",
                  "reconcile_variants.py", "validate_models.py",
-                 "fused_swiglu.py", "fused_rope.py"):
+                 "fused_swiglu.py", "fused_rope.py", "stage_artifacts.py"):
         digest.update(name.encode("utf-8") + b"\0")
         digest.update((root / name).read_bytes())
     return digest.hexdigest()

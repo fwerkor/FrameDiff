@@ -103,6 +103,24 @@ def test_scheduler_never_accepts_missing_pass_artifact(tmp_path):
     assert _task_result(task, records, output) == "PASS"
 
 
+def test_scheduler_accepts_ascend_stage_completion_schema(tmp_path):
+    from experiments.gpu.scheduler import Task, _task_result
+    task = Task("qwen2", "pytorch-native", "ancestor", 1, ())
+    output, records = tmp_path / "output", tmp_path / "records"
+    for phase in ("baseline", "preturb"):
+        label = "pytorch-native-" + phase
+        out = output / "qwen2" / "ancestor" / label
+        rec = records / "qwen2" / "ancestor" / label
+        out.mkdir(parents=True)
+        rec.mkdir(parents=True)
+        (out / "final_output.pt").write_bytes(b"tensor")
+        for name in ("execution.csv", "training_log.csv",
+                     "trace_index.jsonl", "runtime_environment.json"):
+            (rec / name).write_text("test")
+        (rec / "status.json").write_text(json.dumps({"status": "PASS"}))
+    assert _task_result(task, records, output) == "PASS"
+
+
 
 def test_manifest_header_guard_rejects_changed_seed_or_gpu_assignments():
     manifest = subset()

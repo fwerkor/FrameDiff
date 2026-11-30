@@ -91,7 +91,10 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
             continue
         outputs = {}
         for phase in PHASES:
-            path = records / model / variant / (framework + "-" + phase) / "result.csv"
+            folder = records / model / variant / (framework + "-" + phase)
+            path = folder / "execution.csv"
+            if not path.exists():
+                path = folder / "result.csv"  # Previously completed CUDA stages
             row = _read_result(path)
             if row is None:
                 break
@@ -124,6 +127,27 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
             if ancestor is not None and row["pair_weight_aligned"] else ""
         )
     summary["paired_metrics_count"] = len(metrics)
+    # Match Ascend's per-variant status.json contract in records/ as well
+    # as keeping separate per-framework statuses for transparent debugging.
+    variant_statuses = {}
+    for item in results:
+        if item.get("model") and item.get("variant") and item.get("training"):
+            variant_statuses.setdefault(
+                (item["model"], item["variant"]), {}
+            )[item["training"]] = item["status"]
+    for (model_name, variant_name), stages in variant_statuses.items():
+        statuses = set(stages.values())
+        overall = (
+            "PASS" if statuses == {"PASS"} else
+            "FAILED" if "FAILED" in statuses else
+            "UNSUPPORTED" if statuses == {"UNSUPPORTED"} else "PARTIAL"
+        )
+        _write_json(records / model_name / variant_name / "status.json", {
+            "task_name": "fullnet",
+            "model": model_name, "variant": variant_name,
+            "iteration": 1, "overall_status": overall,
+            "trainings": stages, "updated_at": _utc(),
+        })
     _write_json(analysis / "data" / "summary.json", summary)
     _write_csv(analysis / "data" / "metrics.csv", metrics, [
         "model", "variant", "framework", "baseline_loss", "perturbed_loss",
@@ -143,7 +167,7 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
                   "Paired numerical comparisons: %d" % len(metrics), "",
                   "Each PASS means successful native framework execution and does not imply cross-framework numerical equality.",
                   "Structural mutations that change model shape may not have weight-aligned initialization, and are excluded from factor-effect claims.",
-                  "Per-stage source snapshots, result.csv, step.csv, runtime.log and trace_index.json are in records/<model>/<variant>/<training>/.",
+                  "As in the Ascend artifact: execution.csv, training_log.csv, runtime.log and trace_index.jsonl live in records/<model>/<variant>/<training>/.",
                   "Analysis dataset: analysis/data/metrics.csv and analysis/data/summary.json.", ""])
     analysis.mkdir(parents=True, exist_ok=True)
     (analysis / "summary.md").write_text("\n".join(lines), encoding="utf-8")
@@ -199,10 +223,8 @@ def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, sh
             return old
     if resume and status_path.exists():
         old = json.loads(status_path.read_text(encoding="utf-8"))
-        if old.get("status") == "PASS" and all((stage_records / n).exists() for n in
-            ("result.csv", "step.csv", "runtime_environment.json", "trace_index.json")) and (
-            stage_output / "sampled_output.pt"
-        ).exists():
+        from .stage_artifacts import stage_finished
+        if old.get("status") == "PASS" and stage_finished(stage_records, stage_output):
             return old
     if p["unsupported"]:
         result = {**base, "status": "UNSUPPORTED", "reason": "; ".join(p["unsupported"])}
@@ -219,6 +241,11 @@ def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, sh
     command += ["-m", "experiments.gpu.stage", "--profile", str(profile_json),
                 "--phase", phase, "--output", str(stage_output), "--records", str(stage_records),
                 "--shared", str(shared_path)]
+    import shlex
+    (stage_records / "run.sh").write_text(
+        "#!/bin/sh\nset -eu\n" + shlex.join(command) + "\n",
+        encoding="utf-8",
+    )
     start = time.perf_counter()
     env = dict(os.environ)
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -261,10 +288,8 @@ def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, sh
                             process.kill()
                         process.wait(timeout=5)
         result["returncode"] = returncode
-        if returncode == 0 and all((stage_records / n).exists() for n in
-            ("result.csv", "step.csv", "runtime_environment.json", "trace_index.json")) and (
-            stage_output / "sampled_output.pt"
-        ).exists():
+        from .stage_artifacts import stage_finished
+        if returncode == 0 and stage_finished(stage_records, stage_output):
             result["status"] = "PASS"
         else:
             result["reason"] = "stage returned nonzero or outputs are missing; see runtime.log"

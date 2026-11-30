@@ -30,15 +30,15 @@ def test_single_command_freezes_full_plan_dry_without_cuda(tmp_path, monkeypatch
     monkeypatch.setattr(campaign, "_check_gpus", lambda *a: pytest.fail("dry-run queried GPUs"))
     result = campaign.main(args(root, "--dry-run"))
     assert result == 0
-    manifest_file = root / "plan/manifest.json"
+    manifest_file = root / "records/plan/manifest.json"
     initial = manifest_file.read_bytes()
     manifest = json.loads(initial)
     assert manifest["logical_jobs"] == 4
     assert manifest["training_stages"] == 8
     assert manifest["source_counts"] == {"qwen2": 2}
-    assert (root / "plan/source_audit.json").is_file()
-    assert (root / "plan/source_audit.md").is_file()
-    assert (root / "plan/runtime_options.json").is_file()
+    assert (root / "records/plan/source_audit.json").is_file()
+    assert (root / "records/plan/source_audit.md").is_file()
+    assert (root / "records/plan/runtime_options.json").is_file()
     assert (root / "records/analysis/campaign_plan.json").is_file()
     assert campaign.main(args(root, "--dry-run")) == 0
     assert manifest_file.read_bytes() == initial
@@ -65,7 +65,7 @@ def test_strict_mode_never_accepts_unsupported_as_numerical_pass(tmp_path, monke
         "--require-all-supported",
     ])
     assert result == 1
-    frozen = json.loads((root / "plan/manifest.json").read_text())
+    frozen = json.loads((root / "records/plan/manifest.json").read_text())
     assert frozen["status_counts"]["UNSUPPORTED"] == 1
 
 
@@ -80,11 +80,11 @@ def test_launcher_lock_refuses_concurrent_same_root(tmp_path):
 def test_resume_recovers_missing_audit_without_changing_frozen_plan(tmp_path):
     root = tmp_path / "jobs"
     assert campaign.main(args(root, "--dry-run")) == 0
-    original = (root / "plan/manifest.json").read_bytes()
-    (root / "plan/source_audit.md").unlink()
+    original = (root / "records/plan/manifest.json").read_bytes()
+    (root / "records/plan/source_audit.md").unlink()
     assert campaign.main(args(root, "--dry-run")) == 0
-    assert (root / "plan/source_audit.md").exists()
-    assert (root / "plan/manifest.json").read_bytes() == original
+    assert (root / "records/plan/source_audit.md").exists()
+    assert (root / "records/plan/manifest.json").read_bytes() == original
 
 
 def test_one_command_model_specific_reviewed_subset(tmp_path):
@@ -99,7 +99,7 @@ def test_one_command_model_specific_reviewed_subset(tmp_path):
         "--frameworks", "pytorch-native", "--scale", "smoke", "--dry-run",
     ])
     assert rc == 0
-    manifest = json.loads((root / "plan/manifest.json").read_text())
+    manifest = json.loads((root / "records/plan/manifest.json").read_text())
     assert manifest["original_prepared_inputs"] == 4
     assert manifest["logical_jobs"] == 4
 
@@ -146,7 +146,7 @@ def test_paper_campaign_locks_native_runtime_versions_across_resume(tmp_path, mo
         "pytorch-native": {"torch": "2.12", "python": "/venv-a/bin/python"}
     })
     assert campaign.main(arguments) == 0
-    lock = root / "plan/environment_lock.json"
+    lock = root / "records/plan/environment_lock.json"
     assert json.loads(lock.read_text())["pytorch-native"]["torch"] == "2.12"
     monkeypatch.setattr(campaign, "_check_frameworks", lambda *a: {
         "pytorch-native": {"torch": "2.13", "python": "/venv-a/bin/python"}

@@ -64,16 +64,22 @@ def _stage_result(task: Task, root: Path, phase: str, output_root: Path | None =
         status = str(json.loads(path.read_text(encoding="utf-8"))["status"])
         if status == "PASS":
             folder = path.parent
-            if any(not (folder / file).is_file() for file in
-                ("result.csv", "step.csv", "runtime_environment.json", "trace_index.json")
+            from .stage_artifacts import stage_finished
+            if output_root is not None:
+                output = output_root / task.model / task.variant / (
+                    task.framework + "-" + phase
+                )
+                if not stage_finished(folder, output):
+                    return "MISSING_OUTPUT"
+            elif not (
+                all((folder / f).is_file() for f in
+                    ("execution.csv", "training_log.csv", "trace_index.jsonl",
+                     "runtime_environment.json"))
+                or all((folder / f).is_file() for f in
+                    ("result.csv", "step.csv", "trace_index.json",
+                     "runtime_environment.json"))
             ):
                 return "MISSING_OUTPUT"
-            if output_root is not None:
-                probe = output_root / task.model / task.variant / (
-                    task.framework + "-" + phase
-                ) / "sampled_output.pt"
-                if not probe.is_file():
-                    return "MISSING_OUTPUT"
         return status
     except (ValueError, KeyError):
         return "CORRUPT"
