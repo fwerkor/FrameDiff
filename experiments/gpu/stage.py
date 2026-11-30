@@ -432,7 +432,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         if p["training"]["precision"] == "fp32":
             raise RuntimeError("flash-attention execution needs fp16 or bf16 in this binding")
 
-    eps = float(p["perturb_eps"]) if phase == "preturb" else 0.0
+    eps = float(p["perturb_eps"]) if phase == "perturb" else 0.0
     component_samples = {}
     component_hooks = []
     if p.get("trace_components") and rank == 0:
@@ -629,7 +629,7 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", type=Path, required=True)
-    parser.add_argument("--phase", choices=("baseline", "preturb"), required=True)
+    parser.add_argument("--phase", choices=("baseline", "perturb"), required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--records", type=Path, required=True)
     parser.add_argument("--shared", type=Path, required=True)

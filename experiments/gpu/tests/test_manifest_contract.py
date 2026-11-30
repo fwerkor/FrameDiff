@@ -86,12 +86,12 @@ def test_scheduler_never_accepts_missing_pass_artifact(tmp_path):
     task = Task("qwen2", "pytorch-native", "ancestor", 1, ())
     records = tmp_path / "records"
     output = tmp_path / "output"
-    for phase in ("baseline", "preturb"):
+    for phase in ("baseline", "perturb"):
         folder = records / "qwen2/ancestor" / ("pytorch-native-" + phase)
         folder.mkdir(parents=True)
         (folder / "status.json").write_text(json.dumps({"status": "PASS"}))
     assert _task_result(task, records, output) == "FAILED"
-    for phase in ("baseline", "preturb"):
+    for phase in ("baseline", "perturb"):
         folder = records / "qwen2/ancestor" / ("pytorch-native-" + phase)
         (folder / "step.csv").write_text("step,loss\n0,1\n")
         (folder / "result.csv").write_text("phase,loss\nbaseline,1\n")
@@ -107,7 +107,7 @@ def test_scheduler_accepts_ascend_stage_completion_schema(tmp_path):
     from experiments.gpu.scheduler import Task, _task_result
     task = Task("qwen2", "pytorch-native", "ancestor", 1, ())
     output, records = tmp_path / "output", tmp_path / "records"
-    for phase in ("baseline", "preturb"):
+    for phase in ("baseline", "perturb"):
         label = "pytorch-native-" + phase
         out = output / "qwen2" / "ancestor" / label
         rec = records / "qwen2" / "ancestor" / label

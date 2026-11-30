@@ -104,13 +104,13 @@ the model/variant/training directory levels are otherwise unchanged:
     │       ├── shared_weight.megatron-core.pth
     │       └── ancestor/
     │           ├── pytorch-native-baseline/final_output.pt
-    │           ├── pytorch-native-preturb/final_output.pt
+    │           ├── pytorch-native-perturb/final_output.pt
     │           ├── deepspeed-baseline/final_output.pt
-    │           ├── deepspeed-preturb/final_output.pt
+    │           ├── deepspeed-perturb/final_output.pt
     │           ├── megatron-core-baseline/final_output.pt
-    │           ├── megatron-core-preturb/final_output.pt
+    │           ├── megatron-core-perturb/final_output.pt
     │           ├── transformers-accelerate-baseline/final_output.pt
-    │           └── transformers-accelerate-preturb/final_output.pt
+    │           └── transformers-accelerate-perturb/final_output.pt
     └── records/
         ├── qwen2/
         │   └── ancestor/

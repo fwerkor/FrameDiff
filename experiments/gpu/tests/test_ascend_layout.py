@@ -66,13 +66,13 @@ def test_original_ascend_tensor_and_records_stage_contract(tmp_path):
 def test_no_duplicate_cuda_compatibility_files(tmp_path):
     torch = pytest.importorskip("torch")
     from experiments.gpu.stage_artifacts import write_stage_artifacts
-    out = tmp_path / "output/qwen2/ancestor/deepspeed-preturb"
-    rec = tmp_path / "records/qwen2/ancestor/deepspeed-preturb"
+    out = tmp_path / "output/qwen2/ancestor/deepspeed-perturb"
+    rec = tmp_path / "records/qwen2/ancestor/deepspeed-perturb"
     write_stage_artifacts(
         output=out, records=rec, sampled=torch.ones(1),
         steps=[{"step": 0, "loss": 1, "grad_max": None,
                 "elapsed_seconds": 0, "peak_gpu_memory_bytes": 0}],
-        framework="deepspeed", phase="preturb", total_seconds=1,
+        framework="deepspeed", phase="perturb", total_seconds=1,
         initialization="seed-identical", perturb_site="embedding",
     )
     assert (out / "final_output.pt").exists()

@@ -79,7 +79,7 @@ def test_legacy_output_and_record_layout(tmp_path):
     assert all(x["status"] == "PLANNED" for x in result)
     for fw in FRAMEWORKS:
         for variant in ("ancestor", "train_weight_decay_0"):
-            for phase in ("baseline", "preturb"):
+            for phase in ("baseline", "perturb"):
                 directory = rec / "qwen2" / variant / (fw + "-" + phase)
                 assert (directory / "config.json").is_file()
                 assert (directory / "mutated_config.yaml").is_file()

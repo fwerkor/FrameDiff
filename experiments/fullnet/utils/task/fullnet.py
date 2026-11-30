@@ -1267,9 +1267,9 @@ def _apply_config(params):
 TRAIN_PREPARE = "prepare"
 TRAIN_PTA_BASELINE = "pta-baseline"
 TRAIN_MSA_BASELINE = "msa-baseline"
-TRAIN_PTA_PRETURB = "pta-preturb"
-TRAIN_MSA_PRETURB = "msa-preturb"
-RUN_TRAININGS = (TRAIN_PTA_BASELINE, TRAIN_MSA_BASELINE, TRAIN_PTA_PRETURB, TRAIN_MSA_PRETURB)
+TRAIN_PTA_PERTURB = "pta-perturb"
+TRAIN_MSA_PERTURB = "msa-perturb"
+RUN_TRAININGS = (TRAIN_PTA_BASELINE, TRAIN_MSA_BASELINE, TRAIN_PTA_PERTURB, TRAIN_MSA_PERTURB)
 
 
 def _model_name_from_path(model_path):
@@ -1429,8 +1429,8 @@ def write_variant_status(
             TRAIN_PREPARE: stages.get(TRAIN_PREPARE, "SKIP"),
             TRAIN_PTA_BASELINE: stages.get(TRAIN_PTA_BASELINE, "SKIP"),
             TRAIN_MSA_BASELINE: stages.get(TRAIN_MSA_BASELINE, "SKIP"),
-            TRAIN_PTA_PRETURB: stages.get(TRAIN_PTA_PRETURB, "SKIP"),
-            TRAIN_MSA_PRETURB: stages.get(TRAIN_MSA_PRETURB, "SKIP"),
+            TRAIN_PTA_PERTURB: stages.get(TRAIN_PTA_PERTURB, "SKIP"),
+            TRAIN_MSA_PERTURB: stages.get(TRAIN_MSA_PERTURB, "SKIP"),
             "baseline-align": stages.get("baseline-align", "SKIP"),
         },
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1493,7 +1493,7 @@ def build_final_overview_markdown(summary):
         "",
         "## Training Matrix",
         "",
-        "| Model | Variant | Iter | Overall | prepare | pta-baseline | msa-baseline | baseline-align | pta-preturb | msa-preturb | Reason |",
+        "| Model | Variant | Iter | Overall | prepare | pta-baseline | msa-baseline | baseline-align | pta-perturb | msa-perturb | Reason |",
         "| --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for record in summary.get("records", []):
@@ -1508,8 +1508,8 @@ def build_final_overview_markdown(summary):
                 pta=trainings.get(TRAIN_PTA_BASELINE, ""),
                 msa=trainings.get(TRAIN_MSA_BASELINE, ""),
                 align=trainings.get("baseline-align", ""),
-                pta_p=trainings.get(TRAIN_PTA_PRETURB, ""),
-                msa_p=trainings.get(TRAIN_MSA_PRETURB, ""),
+                pta_p=trainings.get(TRAIN_PTA_PERTURB, ""),
+                msa_p=trainings.get(TRAIN_MSA_PERTURB, ""),
                 reason=str(record.get("reason", "") or "").replace("|", "/"),
             )
         )
@@ -1621,13 +1621,17 @@ def _expand_repair_training_selector(selector):
         if not item or item in {"*", "all"}:
             expanded.update(RUN_TRAININGS)
         elif item in {"pta", "pta-*"}:
-            expanded.update((TRAIN_PTA_BASELINE, TRAIN_PTA_PRETURB))
+            expanded.update((TRAIN_PTA_BASELINE, TRAIN_PTA_PERTURB))
         elif item in {"msa", "msa-*"}:
-            expanded.update((TRAIN_MSA_BASELINE, TRAIN_MSA_PRETURB))
+            expanded.update((TRAIN_MSA_BASELINE, TRAIN_MSA_PERTURB))
         elif item in {"baseline", "*-baseline"}:
             expanded.update((TRAIN_PTA_BASELINE, TRAIN_MSA_BASELINE))
-        elif item in {"preturb", "perturb", "*-preturb"}:
-            expanded.update((TRAIN_PTA_PRETURB, TRAIN_MSA_PRETURB))
+        elif item in {"perturb", "*-perturb", "preturb", "*-preturb"}:
+            # Accept previously saved repair selectors, but always schedule
+            # newly named perturb stages.
+            expanded.update((TRAIN_PTA_PERTURB, TRAIN_MSA_PERTURB))
+        elif item.endswith("-preturb"):
+            expanded.add(item.replace("-preturb", "-perturb"))
         else:
             expanded.add(item)
     return expanded
@@ -2007,8 +2011,8 @@ def main(params):
                         TRAIN_PREPARE: "SKIP",
                         TRAIN_PTA_BASELINE: "SKIP",
                         TRAIN_MSA_BASELINE: "SKIP",
-                        TRAIN_PTA_PRETURB: "SKIP",
-                        TRAIN_MSA_PRETURB: "SKIP",
+                        TRAIN_PTA_PERTURB: "SKIP",
+                        TRAIN_MSA_PERTURB: "SKIP",
                         "baseline-align": "SKIP",
                     }
                     record = {
@@ -2325,18 +2329,18 @@ def main(params):
                         )
 
                     if Config.TRACE_ENABLED and Config.TRACE_PERTURBATION_RUNS:
-                        if not stage_needs.get(TRAIN_PTA_PRETURB, True):
-                            pta_perturb_dir = stage_output_dir(output_root, model_name, variant_name, TRAIN_PTA_PRETURB, i, max_iterations)
-                            pta_perturb_record_dir = stage_record_dir(records_root, model_name, variant_name, TRAIN_PTA_PRETURB, i, max_iterations)
+                        if not stage_needs.get(TRAIN_PTA_PERTURB, True):
+                            pta_perturb_dir = stage_output_dir(output_root, model_name, variant_name, TRAIN_PTA_PERTURB, i, max_iterations)
+                            pta_perturb_record_dir = stage_record_dir(records_root, model_name, variant_name, TRAIN_PTA_PERTURB, i, max_iterations)
                             pta_perturb_files = stage_files(pta_perturb_dir, pta_perturb_record_dir)
-                            stage_results[TRAIN_PTA_PRETURB] = "OK"
-                            log_info(f"[{_stage_label(model_name, variant_name, TRAIN_PTA_PRETURB, i)}] 补测跳过：已有有效插桩结果")
+                            stage_results[TRAIN_PTA_PERTURB] = "OK"
+                            log_info(f"[{_stage_label(model_name, variant_name, TRAIN_PTA_PERTURB, i)}] 补测跳过：已有有效插桩结果")
                         else:
                             utils.control.clean.kill_pretraingpt()
-                            pta_perturb_dir, pta_perturb_record_dir = fresh_stage_dirs(output_root, records_root, model_name, variant_name, TRAIN_PTA_PRETURB, i, max_iterations)
+                            pta_perturb_dir, pta_perturb_record_dir = fresh_stage_dirs(output_root, records_root, model_name, variant_name, TRAIN_PTA_PERTURB, i, max_iterations)
                             pta_perturb_files = stage_files(pta_perturb_dir, pta_perturb_record_dir)
                             copy_variant_inputs(pta_perturb_record_dir, source_json, source_yaml, runtime_json, runtime_yaml)
-                            log_step(f"{model_name}/{variant_name} {TRAIN_PTA_PRETURB}: PTA 输入扰动")
+                            log_step(f"{model_name}/{variant_name} {TRAIN_PTA_PERTURB}: PTA 输入扰动")
                             pta_perturb_ok = run_pta_verify_stage(
                                 i,
                                 mutate_args_common,
@@ -2351,7 +2355,7 @@ def main(params):
                                 result_csv_path=pta_perturb_files["result_csv"],
                                 trace_dir=pta_perturb_files["trace_dir"],
                                 trace_record_dir=pta_perturb_files["trace_record_dir"],
-                                trace_run_name=TRAIN_PTA_PRETURB,
+                                trace_run_name=TRAIN_PTA_PERTURB,
                                 perturb=True,
                                 perturb_eps=Config.TRACE_PERTURB_EPS,
                                 script_output_path=pta_perturb_files["script"],
@@ -2362,26 +2366,26 @@ def main(params):
                             )
                             archive_stage_runtime(pta_perturb_record_dir, model_name)
                             if not pta_perturb_ok or not csv_iteration_is_valid(pta_perturb_files["result_csv"], i):
-                                stage_results[TRAIN_PTA_PRETURB] = "ERROR"
-                                fail_current(f"{TRAIN_PTA_PRETURB} 失败或结果无效: {pta_perturb_files['runtime_log']}")
+                                stage_results[TRAIN_PTA_PERTURB] = "ERROR"
+                                fail_current(f"{TRAIN_PTA_PERTURB} 失败或结果无效: {pta_perturb_files['runtime_log']}")
                             else:
-                                stage_results[TRAIN_PTA_PRETURB] = "OK"
-                                if repair_missing and stage_needs.get(TRAIN_PTA_PRETURB, False):
-                                    _append_repaired_run(repaired_runs, model_name, variant_name, i, TRAIN_PTA_PRETURB)
+                                stage_results[TRAIN_PTA_PERTURB] = "OK"
+                                if repair_missing and stage_needs.get(TRAIN_PTA_PERTURB, False):
+                                    _append_repaired_run(repaired_runs, model_name, variant_name, i, TRAIN_PTA_PERTURB)
 
-                        if not stage_needs.get(TRAIN_MSA_PRETURB, True):
-                            msa_perturb_dir = stage_output_dir(output_root, model_name, variant_name, TRAIN_MSA_PRETURB, i, max_iterations)
-                            msa_perturb_record_dir = stage_record_dir(records_root, model_name, variant_name, TRAIN_MSA_PRETURB, i, max_iterations)
+                        if not stage_needs.get(TRAIN_MSA_PERTURB, True):
+                            msa_perturb_dir = stage_output_dir(output_root, model_name, variant_name, TRAIN_MSA_PERTURB, i, max_iterations)
+                            msa_perturb_record_dir = stage_record_dir(records_root, model_name, variant_name, TRAIN_MSA_PERTURB, i, max_iterations)
                             msa_perturb_files = stage_files(msa_perturb_dir, msa_perturb_record_dir)
-                            stage_results[TRAIN_MSA_PRETURB] = "OK"
-                            log_info(f"[{_stage_label(model_name, variant_name, TRAIN_MSA_PRETURB, i)}] 补测跳过：已有有效插桩结果")
+                            stage_results[TRAIN_MSA_PERTURB] = "OK"
+                            log_info(f"[{_stage_label(model_name, variant_name, TRAIN_MSA_PERTURB, i)}] 补测跳过：已有有效插桩结果")
                         else:
                             utils.control.clean.kill_pretraingpt()
-                            msa_perturb_dir, msa_perturb_record_dir = fresh_stage_dirs(output_root, records_root, model_name, variant_name, TRAIN_MSA_PRETURB, i, max_iterations)
+                            msa_perturb_dir, msa_perturb_record_dir = fresh_stage_dirs(output_root, records_root, model_name, variant_name, TRAIN_MSA_PERTURB, i, max_iterations)
                             msa_perturb_files = stage_files(msa_perturb_dir, msa_perturb_record_dir)
                             copy_variant_inputs(msa_perturb_record_dir, source_json, source_yaml, runtime_json, runtime_yaml)
                             reset_msrun_log()
-                            log_step(f"{model_name}/{variant_name} {TRAIN_MSA_PRETURB}: MSA 输入扰动")
+                            log_step(f"{model_name}/{variant_name} {TRAIN_MSA_PERTURB}: MSA 输入扰动")
                             msa_perturb_ok = run_msa_verify_load(
                                 i,
                                 mutate_args_common,
@@ -2395,7 +2399,7 @@ def main(params):
                                 result_csv_path=msa_perturb_files["result_csv"],
                                 trace_dir=msa_perturb_files["trace_dir"],
                                 trace_record_dir=msa_perturb_files["trace_record_dir"],
-                                trace_run_name=TRAIN_MSA_PRETURB,
+                                trace_run_name=TRAIN_MSA_PERTURB,
                                 perturb=True,
                                 perturb_eps=Config.TRACE_PERTURB_EPS,
                                 script_output_path=msa_perturb_files["script"],
@@ -2405,18 +2409,18 @@ def main(params):
                                 optimizer_env=optimizer_env,
                             )
                             msa_perturb_finished = (
-                                wait_msa_finish_csv(i, msa_perturb_files["result_csv"], TRAIN_MSA_PRETURB, monitor_log=msa_monitor_log)
+                                wait_msa_finish_csv(i, msa_perturb_files["result_csv"], TRAIN_MSA_PERTURB, monitor_log=msa_monitor_log)
                                 if msa_perturb_ok
                                 else False
                             )
                             archive_stage_runtime(msa_perturb_record_dir, model_name, include_msrun=True)
                             if not msa_perturb_ok or not msa_perturb_finished or not csv_iteration_is_valid(msa_perturb_files["result_csv"], i):
-                                stage_results[TRAIN_MSA_PRETURB] = "ERROR"
-                                fail_current(f"{TRAIN_MSA_PRETURB} 失败或结果无效: {msa_perturb_files['runtime_log']}")
+                                stage_results[TRAIN_MSA_PERTURB] = "ERROR"
+                                fail_current(f"{TRAIN_MSA_PERTURB} 失败或结果无效: {msa_perturb_files['runtime_log']}")
                             else:
-                                stage_results[TRAIN_MSA_PRETURB] = "OK"
-                                if repair_missing and stage_needs.get(TRAIN_MSA_PRETURB, False):
-                                    _append_repaired_run(repaired_runs, model_name, variant_name, i, TRAIN_MSA_PRETURB)
+                                stage_results[TRAIN_MSA_PERTURB] = "OK"
+                                if repair_missing and stage_needs.get(TRAIN_MSA_PERTURB, False):
+                                    _append_repaired_run(repaired_runs, model_name, variant_name, i, TRAIN_MSA_PERTURB)
 
                     final_status = "FAILED" if record["overall_status"] == "FAILED" else "PASS"
                     final_reason = record["reason"] if final_status == "FAILED" else "变体执行完成"
@@ -2498,7 +2502,7 @@ def main(params):
     for record in run_records:
         trainings = record.get("trainings", {})
         log_info(
-            "[FullNet][训练总览] {model}/{variant}/iter{iteration}: {overall} | prepare={prepare} | pta-baseline={pta} | msa-baseline={msa} | baseline-align={align} | pta-preturb={pta_p} | msa-preturb={msa_p} | {reason}".format(
+            "[FullNet][训练总览] {model}/{variant}/iter{iteration}: {overall} | prepare={prepare} | pta-baseline={pta} | msa-baseline={msa} | baseline-align={align} | pta-perturb={pta_p} | msa-perturb={msa_p} | {reason}".format(
                 model=record.get("model"),
                 variant=record.get("variant"),
                 iteration=record.get("iteration"),
@@ -2507,8 +2511,8 @@ def main(params):
                 pta=trainings.get(TRAIN_PTA_BASELINE, ""),
                 msa=trainings.get(TRAIN_MSA_BASELINE, ""),
                 align=trainings.get("baseline-align", ""),
-                pta_p=trainings.get(TRAIN_PTA_PRETURB, ""),
-                msa_p=trainings.get(TRAIN_MSA_PRETURB, ""),
+                pta_p=trainings.get(TRAIN_PTA_PERTURB, ""),
+                msa_p=trainings.get(TRAIN_MSA_PERTURB, ""),
                 reason=record.get("reason", ""),
             )
         )

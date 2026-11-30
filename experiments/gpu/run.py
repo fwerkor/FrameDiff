@@ -27,7 +27,7 @@ from .profile import EXPERIMENTS_ROOT, FRAMEWORKS, models, profile, variants
 FULLNET_ROOT = EXPERIMENTS_ROOT / "fullnet"
 OUTPUT_DEFAULT = FULLNET_ROOT / "output"
 RECORDS_DEFAULT = FULLNET_ROOT / "records"
-PHASES = ("baseline", "preturb")
+PHASES = ("baseline", "perturb")
 
 def _utc():
     return datetime.now(timezone.utc).isoformat()
@@ -58,11 +58,21 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
     # Each invocation may select a single framework and Python environment.
     # Reconstruct the complete campaign from stage status files to avoid
     # overwriting results from prior framework invocations.
-    all_results = []
+    from .stage_artifacts import canonical_training, existing_stage_dir
+    by_stage = {}
     for status_path in sorted(records.glob("*/*/*/status.json")):
-        all_results.append(json.loads(status_path.read_text(encoding="utf-8")))
-    if all_results:
-        results = all_results
+        original = json.loads(status_path.read_text(encoding="utf-8"))
+        item = dict(original)
+        stored_training = status_path.parent.name
+        item["training"] = canonical_training(stored_training)
+        item["phase"] = "perturb" if original.get("phase") == "preturb" else original.get("phase")
+        item["_source_training"] = stored_training
+        key = (item.get("model"), item.get("variant"), item.get("framework"), item.get("phase"))
+        previous = by_stage.get(key)
+        if previous is None or stored_training == item["training"]:
+            by_stage[key] = item
+    if by_stage:
+        results = list(by_stage.values())
     summary = {
         "schema_version": 1,
         "experiment": "FrameDiff-GPU-four-stacks",
@@ -76,7 +86,9 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
     summary["total_stage_wall_seconds"] = round(sum(float(x.get("wall_seconds", 0)) for x in actual), 6)
     gpu_seconds = 0.0
     for item in actual:
-        config = records / item["model"] / item["variant"] / item["training"] / "config.json"
+        config = records / item["model"] / item["variant"] / item.get(
+            "_source_training", item["training"]
+        ) / "config.json"
         p = json.loads(config.read_text(encoding="utf-8"))
         gpu_seconds += float(item.get("wall_seconds", 0)) * p["parallel"]["world_size"]
     summary["total_gpu_hours"] = round(gpu_seconds / 3600, 6)
@@ -91,7 +103,9 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
             continue
         outputs = {}
         for phase in PHASES:
-            folder = records / model / variant / (framework + "-" + phase)
+            folder = existing_stage_dir(
+                records, model, variant, framework + "-" + phase
+            )
             path = folder / "execution.csv"
             if not path.exists():
                 path = folder / "result.csv"  # Previously completed CUDA stages
@@ -102,16 +116,16 @@ def _write_analysis(records: Path, results: list[dict], *, meta: dict) -> None:
         if len(outputs) != 2:
             continue
         baseline = float(outputs["baseline"]["final_loss"])
-        perturbed = float(outputs["preturb"]["final_loss"])
+        perturbed = float(outputs["perturb"]["final_loss"])
         changed = abs(perturbed - baseline)
-        alignment = outputs["preturb"]["initialization"]
+        alignment = outputs["perturb"]["initialization"]
         metrics.append({
             "model": model, "variant": variant, "framework": framework,
             "baseline_loss": baseline, "perturbed_loss": perturbed,
             "max_abs_loss_delta": changed,
             "relative_loss_delta": changed / max(abs(baseline), 1e-12),
             "baseline_wall_seconds": float(arms["baseline"].get("wall_seconds", 0)),
-            "perturb_wall_seconds": float(arms["preturb"].get("wall_seconds", 0)),
+            "perturb_wall_seconds": float(arms["perturb"].get("wall_seconds", 0)),
             "initialization": alignment,
             "pair_weight_aligned": alignment in ("seed-identical", "shared-ancestor"),
             "scale": arms["baseline"]["scale"],

@@ -57,7 +57,11 @@ def build_tasks(*, selected_models: list[str], frameworks: list[str],
 
 
 def _stage_result(task: Task, root: Path, phase: str, output_root: Path | None = None) -> str:
-    path = root / task.model / task.variant / (task.framework + "-" + phase) / "status.json"
+    from .stage_artifacts import existing_stage_dir
+    stage_folder = existing_stage_dir(
+        root, task.model, task.variant, task.framework + "-" + phase
+    )
+    path = stage_folder / "status.json"
     if not path.exists():
         return "MISSING"
     try:
@@ -66,8 +70,8 @@ def _stage_result(task: Task, root: Path, phase: str, output_root: Path | None =
             folder = path.parent
             from .stage_artifacts import stage_finished
             if output_root is not None:
-                output = output_root / task.model / task.variant / (
-                    task.framework + "-" + phase
+                output = (
+                    output_root / task.model / task.variant / stage_folder.name
                 )
                 if not stage_finished(folder, output):
                     return "MISSING_OUTPUT"

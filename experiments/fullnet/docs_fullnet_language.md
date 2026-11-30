@@ -20,7 +20,7 @@ The runner reads the selected model config and builds the corresponding decoder 
 
 ## Comparison Path
 
-The extracted workflow reads prepared variants from `../mutated_config/<model>/`. `ancestor` runs `prepare`; every enabled variant then runs `pta-baseline`, `msa-baseline`, `pta-preturb`, and `msa-preturb` with the shared ancestor weight.
+The extracted workflow reads prepared variants from `../mutated_config/<model>/`. `ancestor` runs `prepare`; every enabled variant then runs `pta-baseline`, `msa-baseline`, `pta-perturb`, and `msa-perturb` with the shared ancestor weight.
 
 RQ3 variants are stored as sibling directories beside `ancestor`. Each variant supplies `mutating.json` and `mutated_config.yaml`; `mutating.json` preserves the legacy node records required by graph loading and adds paper metadata plus `runtime_overrides` for runtime args, launcher settings, environment variables, optimizer settings, and runtime controls. Per-model manifests record generated variants and skipped model-inapplicable variants.
 

@@ -49,7 +49,7 @@ FrameDiff uses this slice for language-model full-network precision experiments:
 2. Run `prepare` only for `ancestor` to produce the shared weight.
 3. Run `pta-baseline` and `msa-baseline` for every variant using the same `ancestor` shared weight.
 4. Check PTA/MSA baseline loss alignment before collecting perturbation data.
-5. Run `pta-preturb` and `msa-preturb` with a one-way `+eps` tensor perturbation.
+5. Run `pta-perturb` and `msa-perturb` with a one-way `+eps` tensor perturbation.
 6. Write public tensor artifacts under `output` and keep scripts, logs, CSVs, variant inputs, trace indexes, summaries, and analysis artifacts under `records`.
 
 The public config keeps PTA/MSA paths, output root, selected models, iteration count, load-step count, `PERTURB_EPS`, and baseline loss tolerance. There is no runtime mutation step: each variant supplies `mutating.json` + `mutated_config.yaml`. Public tensor artifacts are kept separate from trace indexes and runtime records.

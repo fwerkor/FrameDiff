@@ -19,6 +19,28 @@ TRAINING_CSV = "training_log.csv"
 EXECUTION_CSV = "execution.csv"
 TRACE_INDEX = "trace_index.jsonl"
 
+
+def canonical_training(name: str) -> str:
+    """Normalize only existing misspelled phase names from historical runs."""
+    return name.replace("-preturb", "-perturb")
+
+
+def existing_stage_dir(records_root: Path, model: str, variant: str,
+                       training: str) -> Path:
+    """Read legacy stage directories without moving or rewriting evidence.
+
+    New training always writes -perturb. The old spelling is a read-only
+    fallback when reconstructing results that were already completed.
+    """
+    folder = records_root / model / variant / training
+    if folder.exists():
+        return folder
+    if training.endswith("-perturb"):
+        legacy = records_root / model / variant / training.replace("-perturb", "-preturb")
+        if legacy.exists():
+            return legacy
+    return folder
+
 # The exact 0-17 IDs from the original Ascend fullnet_trace.COMPONENT_CATALOG.
 COMPONENT_IDS = {
     "full_network": 0,

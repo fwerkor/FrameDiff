@@ -331,8 +331,8 @@ class FullNetConfigTests(unittest.TestCase):
                         "pta-baseline": "OK",
                         "msa-baseline": "ERROR",
                         "baseline-align": "SKIP",
-                        "pta-preturb": "SKIP",
-                        "msa-preturb": "SKIP",
+                        "pta-perturb": "SKIP",
+                        "msa-perturb": "SKIP",
                     },
                 }
             ],
@@ -376,7 +376,7 @@ class FullNetAnalysisTests(unittest.TestCase):
             variant_dir = output_root / "qwen2" / "ancestor"
             pta_dir = variant_dir / "pta-baseline"
             msa_dir = variant_dir / "msa-baseline"
-            msa_perturb_dir = variant_dir / "msa-preturb"
+            msa_perturb_dir = variant_dir / "msa-perturb"
             mutant_dir = output_root / "qwen2" / "mutant-a"
             mutant_pta_dir = mutant_dir / "pta-baseline"
             mutant_msa_dir = mutant_dir / "msa-baseline"
@@ -401,8 +401,8 @@ class FullNetAnalysisTests(unittest.TestCase):
                             "prepare": "OK",
                             "pta-baseline": "OK",
                             "msa-baseline": "OK",
-                            "pta-preturb": "OK",
-                            "msa-preturb": "OK",
+                            "pta-perturb": "OK",
+                            "msa-perturb": "OK",
                             "baseline-align": "ERROR",
                         },
                     },
@@ -440,8 +440,8 @@ class FullNetAnalysisTests(unittest.TestCase):
                             "prepare": "SKIP",
                             "pta-baseline": "OK",
                             "msa-baseline": "OK",
-                            "pta-preturb": "OK",
-                            "msa-preturb": "OK",
+                            "pta-perturb": "OK",
+                            "msa-perturb": "OK",
                             "baseline-align": "WARN",
                         },
                     },
@@ -742,6 +742,46 @@ class FullNetTraceTests(unittest.TestCase):
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
+
+
+class FullNetLegacyPerturbationTests(unittest.TestCase):
+    def test_ascend_report_reads_historical_misspelled_stage(self) -> None:
+        from utils.analyze.fullnet_result import _new_variant_payload, _stage_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_stage = root / "pta-preturb"
+            old_stage.mkdir()
+            (old_stage / "execution.csv").write_text("Iteration,Loss\n1,2.5\n")
+            status = {
+                "overall_status": "PASS",
+                "trainings": {"pta-preturb": "OK", "msa-preturb": "OK"},
+            }
+            (root / "status.json").write_text(json.dumps(status))
+            self.assertEqual(
+                _stage_dir(root, "pta-perturb", 1), old_stage
+            )
+            report = _new_variant_payload("qwen2", "ancestor", root, 1)
+            self.assertEqual(report["pta_perturb"], "OK")
+            self.assertEqual(report["msa_perturb"], "OK")
+            self.assertEqual(report["pta_perturb_loss"], 2.5)
+            self.assertEqual(report["artifacts"]["pta-perturb"], str(old_stage))
+            self.assertFalse((root / "pta-perturb").exists())
+
+    def test_original_repair_selector_corrects_legacy_name(self) -> None:
+        from utils.task.fullnet import (
+            _expand_repair_training_selector,
+            TRAIN_PTA_PERTURB, TRAIN_MSA_PERTURB,
+        )
+        expected = {TRAIN_PTA_PERTURB, TRAIN_MSA_PERTURB}
+        self.assertEqual(_expand_repair_training_selector("perturb"), expected)
+        self.assertEqual(_expand_repair_training_selector("preturb"), expected)
+        self.assertEqual(_expand_repair_training_selector("*-preturb"), expected)
+        self.assertEqual(
+            _expand_repair_training_selector("pta-preturb"), {TRAIN_PTA_PERTURB}
+        )
+        self.assertEqual(
+            _expand_repair_training_selector("msa-preturb"), {TRAIN_MSA_PERTURB}
+        )
 
 
 if __name__ == "__main__":

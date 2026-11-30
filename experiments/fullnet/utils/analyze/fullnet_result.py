@@ -234,8 +234,22 @@ def _has_precision_hint_in_dirs(paths: list[Path]) -> bool:
 
 def _stage_dir(variant_dir: Path, training: str, iteration: int) -> Path:
     base = variant_dir / training
+    # Read old saved datasets without renaming their on-disk evidence.
+    # Only historical input is allowed to retain the old misspelling.
+    if not base.is_dir() and training.endswith("-perturb"):
+        legacy = variant_dir / training.replace("-perturb", "-preturb")
+        if legacy.is_dir():
+            base = legacy
     iter_dir = base / f"iter_{iteration}"
     return iter_dir if iter_dir.is_dir() else base
+
+
+def _training_status(trainings: dict, key: str, default: str = "UNKNOWN") -> str:
+    if key in trainings:
+        return str(trainings[key])
+    if key.endswith("-perturb"):
+        return str(trainings.get(key.replace("-perturb", "-preturb"), default))
+    return str(trainings.get(key, default))
 
 
 def _variant_iterations(variant_dir: Path) -> list[int]:
@@ -272,13 +286,13 @@ def _new_variant_payload(model: str, variant: str, variant_dir: Path, iteration:
     trainings = status.get("trainings") if isinstance(status.get("trainings"), dict) else {}
     pta_dir = _stage_dir(variant_dir, "pta-baseline", iteration)
     msa_dir = _stage_dir(variant_dir, "msa-baseline", iteration)
-    pta_preturb_dir = _stage_dir(variant_dir, "pta-preturb", iteration)
-    msa_preturb_dir = _stage_dir(variant_dir, "msa-preturb", iteration)
-    stage_dirs = [pta_dir, msa_dir, pta_preturb_dir, msa_preturb_dir]
+    pta_perturb_dir = _stage_dir(variant_dir, "pta-perturb", iteration)
+    msa_perturb_dir = _stage_dir(variant_dir, "msa-perturb", iteration)
+    stage_dirs = [pta_dir, msa_dir, pta_perturb_dir, msa_perturb_dir]
     pta_loss = _read_iteration_loss(pta_dir / "execution.csv", iteration)
     msa_loss = _read_iteration_loss(msa_dir / "execution.csv", iteration)
-    pta_preturb_loss = _read_iteration_loss(pta_preturb_dir / "execution.csv", iteration)
-    msa_preturb_loss = _read_iteration_loss(msa_preturb_dir / "execution.csv", iteration)
+    pta_perturb_loss = _read_iteration_loss(pta_perturb_dir / "execution.csv", iteration)
+    msa_perturb_loss = _read_iteration_loss(msa_perturb_dir / "execution.csv", iteration)
     baseline_alignment = (
         _load_json(variant_dir / ("baseline_alignment.json" if iteration == 1 else f"baseline_alignment_iter_{iteration}.json"))
         or _baseline_alignment(msa_dir)
@@ -293,17 +307,17 @@ def _new_variant_payload(model: str, variant: str, variant_dir: Path, iteration:
         "prepare": str(trainings.get("prepare", "SKIP")),
         "pta_load": str(trainings.get("pta-baseline", "UNKNOWN")),
         "msa_load": str(trainings.get("msa-baseline", "UNKNOWN")),
-        "pta_preturb": str(trainings.get("pta-preturb", "UNKNOWN")),
-        "msa_preturb": str(trainings.get("msa-preturb", "UNKNOWN")),
+        "pta_perturb": _training_status(trainings, "pta-perturb"),
+        "msa_perturb": _training_status(trainings, "msa-perturb"),
         "baseline_align": str(trainings.get("baseline-align", "UNKNOWN")),
         "baseline_alignment": baseline_alignment,
         "pta_loss": pta_loss,
         "msa_loss": msa_loss,
-        "pta_preturb_loss": pta_preturb_loss,
-        "msa_preturb_loss": msa_preturb_loss,
+        "pta_perturb_loss": pta_perturb_loss,
+        "msa_perturb_loss": msa_perturb_loss,
         "pta_msa_abs_loss_delta": _loss_delta(pta_loss, msa_loss),
-        "pta_metamorphic_abs_loss_delta": _loss_delta(pta_loss, pta_preturb_loss),
-        "msa_metamorphic_abs_loss_delta": _loss_delta(msa_loss, msa_preturb_loss),
+        "pta_metamorphic_abs_loss_delta": _loss_delta(pta_loss, pta_perturb_loss),
+        "msa_metamorphic_abs_loss_delta": _loss_delta(msa_loss, msa_perturb_loss),
         "has_precision_hint": _has_precision_hint_in_dirs(stage_dirs),
         "baseline_aligned": baseline_alignment.get("aligned"),
         "baseline_alignment_required": baseline_alignment.get("required"),
@@ -312,8 +326,8 @@ def _new_variant_payload(model: str, variant: str, variant_dir: Path, iteration:
             "variant_root": str(variant_dir),
             "pta-baseline": str(pta_dir),
             "msa-baseline": str(msa_dir),
-            "pta-preturb": str(pta_preturb_dir),
-            "msa-preturb": str(msa_preturb_dir),
+            "pta-perturb": str(pta_perturb_dir),
+            "msa-perturb": str(msa_perturb_dir),
         },
     }
 
@@ -340,7 +354,7 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
         f"- traced tensors: {payload.get('trace_tensor_count')}",
         f"- traced weights: {payload.get('trace_weight_count')}",
         "",
-        "| model | variant | iter | status | baseline aligned | PTA loss | MSA loss | |PTA-MSA| | MSA preturb | |MSA-MSA'| | trace tensors | trace weights |",
+        "| model | variant | iter | status | baseline aligned | PTA loss | MSA loss | |PTA-MSA| | MSA perturb | |MSA-MSA'| | trace tensors | trace weights |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for item in payload.get("iterations", []):
@@ -352,7 +366,7 @@ def _write_markdown(path: Path, payload: dict[str, Any]) -> None:
         row["weight_count"] = trace.get("weight_count", 0)
         lines.append(
             "| {model} | {variant} | {iteration} | {status} | {baseline_aligned} | {pta_loss} | {msa_loss} | {pta_msa_abs_loss_delta} | "
-            "{msa_preturb_loss} | {msa_metamorphic_abs_loss_delta} | {tensor_count} | {weight_count} |".format(**row)
+            "{msa_perturb_loss} | {msa_metamorphic_abs_loss_delta} | {tensor_count} | {weight_count} |".format(**row)
         )
     lines.append("")
     lines.append("Runtime logs, step-level CSVs, variant inputs, and full tensor/weight traces are kept in each training directory.")
@@ -373,7 +387,7 @@ def _write_html(path: Path, payload: dict[str, Any]) -> None:
             f"<td>{item['pta_loss']}</td>"
             f"<td>{item['msa_loss']}</td>"
             f"<td>{item['pta_msa_abs_loss_delta']}</td>"
-            f"<td>{item.get('msa_preturb_loss')}</td>"
+            f"<td>{item.get('msa_perturb_loss')}</td>"
             f"<td>{item.get('msa_metamorphic_abs_loss_delta')}</td>"
             f"<td>{trace.get('tensor_count', 0)}</td>"
             f"<td>{trace.get('weight_count', 0)}</td>"
@@ -398,7 +412,7 @@ def _write_html(path: Path, payload: dict[str, Any]) -> None:
   <p>Baseline alignment failures: {payload.get('baseline_alignment_failures')}</p>
   <p>Traced tensors: {payload.get('trace_tensor_count')} | Traced weights: {payload.get('trace_weight_count')}</p>
   <table>
-    <thead><tr><th>model</th><th>variant</th><th>iter</th><th>status</th><th>baseline aligned</th><th>PTA loss</th><th>MSA loss</th><th>|PTA-MSA|</th><th>MSA preturb</th><th>|MSA-MSA'|</th><th>trace tensors</th><th>trace weights</th></tr></thead>
+    <thead><tr><th>model</th><th>variant</th><th>iter</th><th>status</th><th>baseline aligned</th><th>PTA loss</th><th>MSA loss</th><th>|PTA-MSA|</th><th>MSA perturb</th><th>|MSA-MSA'|</th><th>trace tensors</th><th>trace weights</th></tr></thead>
     <tbody>{''.join(rows)}</tbody>
   </table>
 </body>

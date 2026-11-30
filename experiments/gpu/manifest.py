@@ -73,7 +73,7 @@ def create_manifest(
                 )
                 task = {
                     "model": model, "variant": name, "framework": framework,
-                    "phases": ["baseline", "preturb"],
+                    "phases": ["baseline", "perturb"],
                     "world_size": p["parallel"]["world_size"],
                     "topology": p["parallel"],
                     "source_yaml": p["source_yaml"],
