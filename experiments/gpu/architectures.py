@@ -241,6 +241,66 @@ class _GrokMoE(nn.Module):
         return combined
 
 
+class _DeepSeekSourceMoE(_GrokMoE):
+    """The prepared 2026 DeepSeek model uses ordinary GQA + routed SwiGLU.
+
+    Its get_gpt_layer_local_spec.multi_latent_attention is explicitly False.
+    Reuse the router/auxiliary-loss dispatch contract, but construct actual
+    SwiGLU rather than Grok's GELU-gated expert weights.
+    """
+    def __init__(self, m: dict, moe: dict, *, pre_softmax: bool,
+                 aux_coeff: float, balancing_type: str):
+        nn.Module.__init__(self)
+        self.expert_count = moe["num_experts"]
+        self.topk = moe["topk"]
+        self.pre_softmax = pre_softmax
+        self.aux_coeff = aux_coeff
+        self.balancing_type = balancing_type
+        self.last_aux_loss = None
+        self.router = nn.Linear(m["hidden_size"], self.expert_count, bias=False)
+        expert_m = {**m, "ffn_hidden_size": moe["moe_intermediate_size"]}
+        self.experts = nn.ModuleList([
+            _SwiGLU(expert_m) for _ in range(self.expert_count)
+        ])
+        self.shared_experts = (
+            _SwiGLU({**m, "ffn_hidden_size":
+                     moe["moe_intermediate_size"] * moe["n_shared_experts"]})
+            if moe["n_shared_experts"] else None
+        )
+
+
+class _DeepSeekSourceLayer(nn.Module):
+    """RMSNorm-GQA attention and SwiGLU/MoE block, no inactive MLA path."""
+    def __init__(self, m: dict, moe: dict, index: int, *, qk_norm: bool,
+                 qkv_bias: bool, pre_softmax: bool, aux_coeff: float,
+                 balancing_type: str):
+        super().__init__()
+        self.input_layernorm = _norm(m["normalization"], m["hidden_size"],
+                                     m["layernorm_epsilon"])
+        self.post_attention_layernorm = _norm(m["normalization"], m["hidden_size"],
+                                              m["layernorm_epsilon"])
+        self.self_attn = _GrokAttention(
+            m, output_multiplier=1.0, qk_norm=qk_norm, qkv_bias=qkv_bias
+        )
+        # Native Megatron defines moe_layer_freq=N as MoE every Nth
+        # 1-based decoder layer. First-K dense replacement is an additional
+        # explicit architectural request, not an alias for disabled MLA.
+        use_moe = (
+            index >= moe["first_k_dense_replace"]
+            and (index + 1) % moe["layer_freq"] == 0
+        )
+        self.mlp = (
+            _DeepSeekSourceMoE(
+                m, moe, pre_softmax=pre_softmax, aux_coeff=aux_coeff,
+                balancing_type=balancing_type
+            ) if use_moe else _SwiGLU(m)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x))
+        return x + self.mlp(self.post_attention_layernorm(x))
+
+
 class _GrokLayer(nn.Module):
     def __init__(self, m: dict, moe: dict, output_multiplier: float, qk_norm: bool, qkv_bias: bool, *, pre_softmax: bool, aux_coeff: float, balancing_type: str):
         super().__init__()
@@ -269,6 +329,16 @@ class _Backbone(nn.Module):
             self.layers = nn.ModuleList([
                 _BaichuanLayer(m, pos_type=pos_type, qk_norm=qk_norm, qkv_bias=qkv_bias) for _ in range(m["num_layers"])
             ])
+        elif kind == "deepseek_v3":
+            if moe is None or moe["num_experts"] < 2 or not 1 <= moe["topk"] <= moe["num_experts"]:
+                raise ValueError("DeepSeek source requires routed experts and valid top-k")
+            self.layers = nn.ModuleList([
+                _DeepSeekSourceLayer(
+                    m, moe, i, qk_norm=qk_norm, qkv_bias=qkv_bias,
+                    pre_softmax=pre_softmax, aux_coeff=aux_coeff,
+                    balancing_type=balancing_type
+                ) for i in range(m["num_layers"])
+            ])
         else:
             if moe is None or moe["num_experts"] < 2 or not 1 <= moe["topk"] <= moe["num_experts"]:
                 raise ValueError("Grok-1 requires valid top-k expert routing")
@@ -296,15 +366,27 @@ class NativeCausalLM(nn.Module):
     def __init__(self, p: dict):
         super().__init__()
         kind = p["family"]
-        if kind not in ("baichuan2", "grok1"):
+        if kind not in ("baichuan2", "grok1", "deepseek_v3"):
             raise ValueError("not a custom architecture: " + kind)
+        if kind == "deepseek_v3" and p["mla"]["enabled"]:
+            raise ValueError(
+                "prepared DeepSeek source does not request MLA; cannot "
+                "substitute a non-MLA custom graph for an enabled MLA graph"
+            )
         m = p["model"]
         special = p.get("special", {})
-        self.config = SimpleNamespace(model_type=kind, use_cache=False)
+        self.config = SimpleNamespace(
+            model_type="deepseek_gpt_moe_nonmla" if kind == "deepseek_v3" else kind,
+            # Native scalars so downstream adapters can read the epsilon and
+            # normalization actually used by this graph.
+            rms_norm_eps=(m["layernorm_epsilon"] if m["normalization"] == "RMSNorm" else None),
+            layer_norm_epsilon=m["layernorm_epsilon"],
+            use_cache=False,
+        )
         self.embedding_multiplier = float(special.get("embedding_multiplier_scale", 1))
         self.output_multiplier = float(special.get("output_multiplier_scale", 1))
         self.model = _Backbone(
-            m, kind=kind, moe=p["moe"] if kind == "grok1" else None,
+            m, kind=kind, moe=p["moe"] if kind in ("grok1", "deepseek_v3") else None,
             pos_type=str(special.get("position_embedding_type", "alibi" if kind == "baichuan2" else "rope")),
             qk_norm=bool(special.get("qk_layernorm", False)),
             qkv_bias=bool(special.get("add_qkv_bias", False)),
@@ -339,9 +421,11 @@ class NativeCausalLM(nn.Module):
                 logits[..., :-1, :].contiguous().float().reshape(-1, logits.shape[-1]),
                 labels[..., 1:].contiguous().reshape(-1),
             )
-            if self.config.model_type == "grok1":
+            if self.config.model_type in ("grok1", "deepseek_gpt_moe_nonmla"):
                 for layer in self.model.layers:
-                    aux = layer.block_sparse_moe.last_aux_loss
+                    module = (layer.block_sparse_moe if self.config.model_type == "grok1"
+                              else layer.mlp)
+                    aux = getattr(module, "last_aux_loss", None)
                     if aux is not None:
                         loss = loss + aux
         return SimpleNamespace(loss=loss, logits=logits)

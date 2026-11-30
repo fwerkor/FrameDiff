@@ -462,6 +462,14 @@ def _configure_fused_swiglu(model, p):
             layer.mlp = FusedMLP(mlp)
         elif hasattr(mlp, "gate_up_proj"):
             layer.mlp = PackedFusedMLP(mlp)
+        elif p["family"] == "deepseek_v3" and hasattr(mlp, "experts"):
+            # Original DeepSeek source disables MLA and uses ordinary
+            # SwiGLU experts, not Grok's GELU-gated expert architecture.
+            mlp.experts = nn.ModuleList([
+                FusedMLP(expert) for expert in mlp.experts
+            ])
+            if mlp.shared_experts is not None:
+                mlp.shared_experts = FusedMLP(mlp.shared_experts)
         else:
             raise RuntimeError("fused SwiGLU has no native adapter for " + p["model_name"])
         count += 1
@@ -482,9 +490,9 @@ def _configure_fused_rotary(model, p):
     """
     if not p["special"]["use_fused_rotary"]:
         return model
-    if p["family"] == "grok1":
-        # Custom Grok has a native split-half RoPE whose trig tables match
-        # fused_rope_tensor. Toggle its actual CUDA attention kernel.
+    if p["family"] in ("grok1", "deepseek_v3"):
+        # Custom Grok and original non-MLA DeepSeek use split-half RoPE whose
+        # trig tables match fused_rope_tensor. Toggle their CUDA kernel.
         for layer in model.model.layers:
             layer.self_attn.use_fused_rotary = True
         return model
@@ -586,10 +594,9 @@ def _configure_mixtral_shared_experts(model, p):
 def _finish(model, p):
     # Distinct custom Baichuan/Grok architecture bindings already control
     # QKV and general biases, normalization and Q/K RMSNorm at construction.
-    if p["family"] in ("baichuan2", "grok1"):
-        # Custom architectures provide native attention and normalization;
-        # activation-only recompute still uses the shared rematerializer.
-        if p["family"] == "baichuan2":
+    if p["family"] in ("baichuan2", "grok1", "deepseek_v3"):
+        # Custom architectures provide native attention and normalization.
+        if p["family"] in ("baichuan2", "deepseek_v3"):
             model = _configure_gated_mlp(model, p)
         model = _configure_activation_recompute(model, p)
         model = _configure_native_rmsnorm(model, p)
@@ -624,7 +631,9 @@ def build_hf_model(p: dict):
         "use_cache": False,
         "tie_word_embeddings": False,
     }
-    if family in ("baichuan2", "grok1"):
+    if family in ("baichuan2", "grok1", "deepseek_v3"):
+        # The original DeepSeek source has multi_latent_attention=False,
+        # so Transformers' always-MLA DeepseekV3ForCausalLM is not equivalent.
         from .architectures import NativeCausalLM
         return _finish(NativeCausalLM(p), p)
     rotary = p["special"]["rotary_base"]
@@ -659,26 +668,5 @@ def build_hf_model(p: dict):
                 p["special"]["moe_router_load_balancing_type"] == "aux_loss"
             ),
             router_aux_loss_coef=p["special"]["moe_aux_loss_coeff"],
-        )), p)
-    if family == "deepseek_v3":
-        from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
-        return _finish(DeepseekV3ForCausalLM(DeepseekV3Config(
-            vocab_size=m["vocab_size"], hidden_size=m["hidden_size"],
-            intermediate_size=m["ffn_hidden_size"],
-            moe_intermediate_size=moe["moe_intermediate_size"],
-            num_hidden_layers=m["num_layers"], num_attention_heads=m["num_attention_heads"],
-            # HF's MLA kv_b_proj materializes one KV head per Q head already;
-            # setting an additional GQA factor would repeat KV heads twice.
-            num_key_value_heads=m["num_attention_heads"],
-            n_shared_experts=moe["n_shared_experts"],
-            n_routed_experts=moe["num_experts"], num_experts_per_tok=moe["topk"],
-            first_k_dense_replace=moe["first_k_dense_replace"],
-            n_group=moe["n_group"], topk_group=moe["topk_group"],
-            kv_lora_rank=mla["kv_lora_rank"], q_lora_rank=mla["q_lora_rank"],
-            qk_rope_head_dim=mla["qk_rope_head_dim"],
-            qk_nope_head_dim=mla["qk_nope_head_dim"],
-            v_head_dim=mla["v_head_dim"],
-            max_position_embeddings=m["max_position_embeddings"],
-            attention_dropout=m["attention_dropout"], attention_bias=p["special"]["add_qkv_bias"], rms_norm_eps=m["layernorm_epsilon"], use_cache=False,
         )), p)
     raise NotImplementedError("Architecture not implemented by native transformers: " + str(family))

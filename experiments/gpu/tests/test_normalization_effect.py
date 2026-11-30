@@ -31,6 +31,12 @@ def test_native_layernorm_epsilon_changes_implementation(model):
     elif model in ("baichuan2", "grok1"):
         norm = net.model.layers[0].input_layernorm
         assert float(getattr(norm, "eps", getattr(norm, "variance_epsilon", -1))) == pytest.approx(eps)
+    elif model == "deepseekv3":
+        # Original non-MLA DeepSeek is a custom native graph, not an HF MLA
+        # config, so its epsilon lives on the native module tree.
+        assert net.config.layer_norm_epsilon == pytest.approx(eps)
+        norm = net.model.layers[0].input_layernorm
+        assert float(getattr(norm, "eps", -1)) == pytest.approx(eps)
     else:
         assert net.config.rms_norm_eps == pytest.approx(eps)
     del net

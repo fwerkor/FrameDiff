@@ -24,8 +24,11 @@ def test_native_gated_mlp_toggle_changes_parameters(model):
     if model == "pangu":
         assert any("gate_proj" in k for k in changed)
     elif model == "deepseekv3":
-        assert any("experts.up_proj" in k for k in changed)
-        assert not any("experts.gate_up_proj" in k for k in changed)
+        # The prepared DeepSeek source is a plain SwiGLU routed MoE, so its
+        # ungated toggle must drop gate_proj from *every* expert and the
+        # shared expert, not rewrite a packed HF gate_up tensor.
+        assert any("experts.0.up_proj.weight" in k for k in changed)
+        assert not any(k.endswith("gate_proj.weight") for k in changed)
     else:
         assert sum(k.endswith("gate_proj.weight") for k in baseline) > 0 or model == "glm4"
         assert not any(k.endswith("gate_proj.weight") for k in changed)

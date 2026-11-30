@@ -15,13 +15,21 @@ Ascend-only flags, and unavailable distributed paths produce `UNSUPPORTED` in
 to verify integration; use `--scale paper` for the model configuration scale
 used in the ICSE artifact.
 
+By default the eight-card campaign schedules **up to 8 concurrent jobs**
+(--workers 8). Workers are a concurrency ceiling, not a forced allocation:
+the scheduler reserves the true TP/PP/EP/CP/DP GPU count for every job and
+never assigns the same card to two active jobs. A GPU-consuming job can occupy
+multiple slots, reducing the number of simultaneous jobs. Set --workers
+explicitly only when a smaller capacity or a different hardware setup requires
+it.
+
 ## Single-command eight-GPU full-network campaign (recommended)
 
 After exclusive ownership of all requested NVIDIA GPUs is confirmed, run
 one command at the repository root. No separate manifest or scheduler commands
 are needed:
 
-    DS_BUILD_OPS=0 python -m experiments.gpu.campaign --root /large-disk/framediff-four-stack --gpus 0,1,2,3,4,5,6,7 --workers 2 --steps 2 --trace-components
+    DS_BUILD_OPS=0 python -m experiments.gpu.campaign --root /large-disk/framediff-four-stack --gpus 0,1,2,3,4,5,6,7 --steps 2 --trace-components
 
 The command freezes all 12 original model families (546 original configs,
 including ancestors), audits the source-tree mutation count, verifies all
@@ -54,7 +62,7 @@ will launch conflicting jobs later; reserve the eight GPUs exclusively.
 The preinstalled unist2 isolated environment, if still present, allows the
 following copy-paste command without any manual Python package preparation:
 
-    cd /home/yanzhou/cyh/framediff-formal-20261129/src && DS_BUILD_OPS=0 /home/yanzhou/cyh/framediff-formal-20261129/env/python312/bin/python -m experiments.gpu.campaign --root /home/yanzhou/cyh/framediff-formal-20261129/full-campaign --gpus 0,1,2,3,4,5,6,7 --workers 2 --steps 2 --trace-components
+    cd /home/yanzhou/cyh/framediff-formal-20261129/src && DS_BUILD_OPS=0 /home/yanzhou/cyh/framediff-formal-20261129/env/python312/bin/python -m experiments.gpu.campaign --root /home/yanzhou/cyh/framediff-formal-20261129/full-campaign --gpus 0,1,2,3,4,5,6,7 --steps 2 --trace-components
 
 Do not launch it while the other ConfigFuzz eight-GPU campaign is active.
 The same one-line command can be reused for safe resume. The source directory
@@ -304,7 +312,7 @@ to a Python interpreter and optional PYTHONPATH. Example:
 
 ### Prepare the eight-card manifest without using GPUs
 
-    python -m experiments.gpu.manifest --all-variants --scale paper       --gpus 0,1,2,3,4,5,6,7 --workers 2       --output /workspace/framegpu-paper/preflight/manifest.json       --summary /workspace/framegpu-paper/preflight/summary.md
+    python -m experiments.gpu.manifest --all-variants --scale paper       --gpus 0,1,2,3,4,5,6,7       --output /workspace/framegpu-paper/preflight/manifest.json       --summary /workspace/framegpu-paper/preflight/summary.md
 
 Then verify scheduling against that frozen manifest without launching jobs:
 

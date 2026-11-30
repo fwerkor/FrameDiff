@@ -296,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variants", default="", help="optional common variant names; omit for all original variants")
     parser.add_argument("--selection-file", type=Path, help="optional reviewed model-specific variant selection JSON")
     parser.add_argument("--gpus", default="0,1,2,3,4,5,6,7")
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=8, help="maximum concurrent jobs (default: 8; actual concurrency limited by free GPUs)")
     parser.add_argument("--scale", choices=("paper", "smoke"), default="paper")
     parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--seed", type=int, default=43)

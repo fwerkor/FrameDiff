@@ -56,7 +56,7 @@ def test_fused_rope_same_cpu_forward_and_backward_parameters(model):
         torch.testing.assert_close(aa[k],bb[k],atol=1e-5,rtol=1e-5)
 
 
-@pytest.mark.parametrize("model", ("baichuan2","glm4","pangu","deepseekv3"))
+@pytest.mark.parametrize("model", ("baichuan2","glm4","pangu"))
 def test_incompatible_native_rope_source_remains_explicitly_unsupported(model):
     p=profile(model,"runtime_use_fused_rotary_pos_emb_on","pytorch-native",scale="smoke")
     assert p["unsupported"]

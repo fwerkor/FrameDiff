@@ -153,3 +153,32 @@ def test_paper_campaign_locks_native_runtime_versions_across_resume(tmp_path, mo
     })
     assert campaign.main(arguments) == 1
     assert json.loads(lock.read_text())["pytorch-native"]["torch"] == "2.12"
+
+
+def test_eight_gpu_campaign_defaults_to_eight_workers(tmp_path):
+    """No --workers flag: eight-GPU launch schedules up to eight jobs."""
+    root = tmp_path / "default-workers"
+    assert campaign.main([
+        "--root", str(root),
+        "--models", "qwen2", "--frameworks", "pytorch-native",
+        "--variants", "train_lr_1e_3",
+        "--scale", "smoke", "--steps", "1", "--dry-run",
+    ]) == 0
+    manifest = json.loads((root / "records/plan/manifest.json").read_text())
+    assert manifest["workers"] == 8
+    assert manifest["gpu_ids"] == list(range(8))
+    assert manifest["training_stages"] == 4
+    assert campaign.main([
+        "--root", str(root),
+        "--models", "qwen2", "--frameworks", "pytorch-native",
+        "--variants", "train_lr_1e_3",
+        "--scale", "smoke", "--steps", "1", "--dry-run",
+    ]) == 0
+    # Changing a frozen campaign from 8 to 2 workers is prohibited:
+    # no silent rescheduling with different parallelism.
+    assert campaign.main([
+        "--root", str(root),
+        "--models", "qwen2", "--frameworks", "pytorch-native",
+        "--variants", "train_lr_1e_3",
+        "--scale", "smoke", "--steps", "1", "--dry-run", "--workers", "2",
+    ]) == 1

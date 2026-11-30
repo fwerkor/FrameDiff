@@ -184,7 +184,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         # Both have explicit native runtime implementations in stage.py.
         if variant == "runtime_use_fused_rotary_pos_emb_on" and (
             framework == "megatron-core"
-            or family not in ("qwen2", "qwen3", "llama", "mixtral", "grok1")
+            or family not in ("qwen2", "qwen3", "llama", "mixtral", "grok1", "deepseek_v3")
         ):
             unsupported.append(
                  "Triton fused standard RoPE only qualified for native "
@@ -195,7 +195,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 unsupported.append("NO_OP: fused SwiGLU disabled already in baseline CUDA graph")
             elif framework == "megatron-core":
                 unsupported.append("Megatron fused SwiGLU has no qualified local Triton kernel/spec")
-            elif family not in ("baichuan2", "glm", "llama", "qwen2", "qwen3"):
+            elif family not in ("baichuan2", "glm", "llama", "qwen2", "qwen3", "deepseek_v3"):
                 unsupported.append("native SwiGLU fuse not mapped for this GLU/expert implementation")
         if variant == "runtime_use_fused_rmsnorm_on" and (
             framework == "megatron-core" or family == "gpt2"
@@ -214,15 +214,12 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
             unsupported.append("expert parallelism requires a native MoE model")
         if variant == "parallel_tp1" and int(c.get("tensor_model_parallel_size", 1)) == 1:
             unsupported.append("requested TP=1 equals ancestor topology (no effective mutation)")
-        if "qk_layernorm" in changes and (
-            family == "gpt2" and framework != "megatron-core"
-            or family == "deepseek_v3" and framework != "megatron-core"
-        ):
-            unsupported.append("Q/K per-head RMSNorm is not mapped for HF MLA or fused GPT2 projections")
+        if "qk_layernorm" in changes and family == "gpt2" and framework != "megatron-core":
+            unsupported.append("Q/K per-head RMSNorm is not mapped for fused GPT2 projections")
         if "normalization" in changes and family == "gpt2":
             unsupported.append("Pangu already uses LayerNorm: no numerical/structural change")
-        if family == "deepseek_v3" and "num_query_groups" in changes:
-            unsupported.append("HF DeepSeek MLA ties KV heads to Q heads; standalone GQA changes are not native")
+        # Original DeepSeek has MLA disabled; its GQA groups now reach a
+        # real native non-MLA Q/K/V head projection instead of an HF no-op.
         if family == "gpt2" and "num_query_groups" in changes and framework != "megatron-core":
             unsupported.append(
                 "HF GPT2 attention has no GQA/KV-group projection: mutation is a native no-op"
@@ -241,26 +238,26 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         # for Baichuan, DeepSeek routed/dense FFN, GLM, Llama and Pangu.
         # Other families have no original gated_linear_unit mutation.
         routed_megatron = framework == "megatron-core" and family == "deepseek_v3"
-        if "moe_router_pre_softmax" in changes and family != "grok1" and not routed_megatron:
-            unsupported.append("router-softmax change needs native Grok or DeepSeek Megatron route")
+        if "moe_router_pre_softmax" in changes and family not in ("grok1", "deepseek_v3"):
+            unsupported.append("router-softmax change needs native Grok/DeepSeek routed experts")
         native_mixtral_router = family == "mixtral" and framework != "megatron-core"
         if "moe_router_load_balancing_type" in changes and (
-            family not in ("grok1",) and not routed_megatron and not native_mixtral_router
+            family not in ("grok1", "deepseek_v3") and not native_mixtral_router
         ):
             unsupported.append("router load balancing change is not mapped")
         if "moe_aux_loss_coeff" in changes and (
-            family not in ("grok1", "mixtral") and not routed_megatron
+            family not in ("grok1", "mixtral", "deepseek_v3")
         ):
             unsupported.append("router aux coefficient change is not mapped")
-        if "moe_layer_freq" in changes and not routed_megatron:
-            unsupported.append("periodic MoE layer frequency needs native Megatron")
-        if framework == "megatron-core" and family == "deepseek_v3" and changes & {
+        if "moe_layer_freq" in changes and framework != "megatron-core" and family != "deepseek_v3":
+            unsupported.append("periodic MoE layer frequency needs a native model path")
+        if family == "deepseek_v3" and not features.get("multi_latent_attention", False) and changes & {
             "kv_lora_rank", "q_lora_rank", "qk_head_dim", "qk_pos_emb_head_dim",
             "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "kv_channels",
         }:
             unsupported.append(
                 "prepared DeepSeek source has multi_latent_attention=False; "
-                "standalone MLA projection mutations cannot affect its native GPT"
+                "standalone MLA projection mutations cannot affect any faithful GPU GPT"
             )
         if "moe_ffn_hidden_size" in changes and family not in ("grok1", "mixtral", "deepseek_v3"):
             unsupported.append("MoE intermediate size change is not mapped")
@@ -335,7 +332,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 "first_k_dense_replace": int(c.get("first_k_dense_replace") or 0),
                 "n_group": int(c.get("moe_router_num_groups") or 1),
                 "topk_group": min(int(c.get("moe_router_topk_group") or c.get("moe_router_num_groups") or 1), int(c.get("moe_router_num_groups") or 1))},
-        "mla": {"enabled": family == "deepseek_v3" or bool(features.get("multi_latent_attention", False)),
+        "mla": {"enabled": bool(features.get("multi_latent_attention", False)),
                 "kv_lora_rank": int(c.get("kv_lora_rank") or 128), "q_lora_rank": int(c.get("q_lora_rank") or 128),
                 "qk_rope_head_dim": int(c.get("qk_rope_head_dim") or 64), "qk_nope_head_dim": int(c.get("qk_nope_head_dim") or 64),
                 "v_head_dim": int(c.get("v_head_dim") or 64)},
