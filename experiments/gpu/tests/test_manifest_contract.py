@@ -65,7 +65,7 @@ def test_noop_mutation_does_not_claim_native_effect():
     assert any(x.startswith("NO_OP:") for x in p["unsupported"])
     q = profile("qwen2", "attention_qkv_bias_on", "pytorch-native")
     assert "special" in q["mutation"]["effective_fields"]
-    assert any("no implemented tensor-sharded" in r for r in q["unsupported"])
+    assert not q["unsupported"], q["unsupported"]
 
 
 def test_legacy_result_guard_rejects_changed_verified_configuration(tmp_path):

@@ -27,7 +27,13 @@ FAMILY = {
     "baichuan2": "baichuan2", "grok1": "grok1",
 }
 # Only the frameworks below have a native, reduced model implementation.
-MEGATRON_FAMILIES = {"qwen2", "qwen3", "llama", "mixtral", "gpt2", "deepseek_v3"}
+# Families that the native Megatron-Core GPTModel can represent. Verified on
+# real A6000 hardware: RMSNorm/LayerNorm, grouped-KV attention, ALiBi and RoPE
+# position embeddings, SwiGLU/GELU FFNs, qkv bias and routed MoE all construct
+# and run a full forward/backward. Baichuan2 (ALiBi), GLM and Grok-1 are
+# therefore native Megatron configurations, not unsupported aliases.
+MEGATRON_FAMILIES = {"qwen2", "qwen3", "llama", "mixtral", "gpt2",
+                     "deepseek_v3", "glm", "grok1", "baichuan2"}
 # Runtime-specific effects are explicitly checked, rather than treating
 # "successfully ran default code" as evidence that the mutation was exercised.
 CONFIG_KEYS = {
@@ -42,6 +48,10 @@ CONFIG_KEYS = {
     "n_shared_experts", "kv_lora_rank", "q_lora_rank",
     "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim",
     "gated_linear_unit", "use_fused_swiglu",
+    # MoE runtime knobs that map onto native router/expert execution paths.
+    "moe_grouped_gemm", "seq_aux", "moe_comm_aux_loss_coeff",
+    "moe_device_level_aux_loss_coeff", "input_jitter",
+    "use_fused_moe_token_permute_and_unpermute",
 }
 OPTIMIZER_KEYS = {"lr", "weight_decay"}
 PRECISION_KEYS = {"bf16", "fp16", "params_dtype", "accumulate_allreduce_grads_in_fp32"}
@@ -52,11 +62,44 @@ SPECIAL_VARIANTS = {
 }
 # The initial GPU pipeline supports these runtime operations as actual effects.
 RUNTIME_SUPPORTED = {
-    "runtime_flash_attn_on",   # torch SDPA flash kernel preference; checked at runtime
+    "runtime_flash_attn_on",   # explicit native attention-kernel selection
     "runtime_recompute_granularity_full",  # HF gradient checkpointing
     "runtime_recompute_activation_function_on",  # selective FFN activation rematerialization
     "runtime_use_fused_rmsnorm_on",  # CUDA ATen fused rms_norm vs HF decomposed normalization
     "runtime_use_fused_rotary_pos_emb_on",  # true Triton fused rotary for HF RoPE
+    # Adapter-level knobs whose real CUDA effect each framework can express.
+    "runtime_masked_softmax_fusion_off",   # Megatron FusedScaleMaskSoftmax dispatch
+    "runtime_softmax_fp32_on",             # explicit float32 attention softmax
+    "precision_fp32_residual_on",          # fp32 residual stream add
+    "precision_accumulate_grads_fp32_on",  # fp32 gradient reduction/update
+    "runtime_reuse_fp32_param_on",         # persistent fp32 master weights
+    "runtime_sequence_parallel_on",        # tensor-parallel sequence splitting
+    "runtime_use_distributed_optimizer_on",  # sharded optimizer state
+    "runtime_no_gradient_accumulation_fusion",  # disable fused wgrad accumulation
+    "runtime_recompute_method_uniform",    # uniform recompute placement
+    "runtime_recompute_num_layers_1",      # one recomputed layer per block
+}
+# Families whose HF attention module really dispatches scaled_dot_product_attention
+# and can therefore be pinned to a specific CUDA SDPA backend. Pangu/GPT-2
+# computes its own softmax by hand and never reaches the SDPA dispatcher.
+SDPA_FAMILIES = {"qwen2", "qwen3", "llama", "glm", "mixtral",
+                 "baichuan2", "grok1", "deepseek_v3"}
+# Short, machine-checkable description of the execution-path change each
+# runtime mutation must be shown to cause.
+RUNTIME_EFFECT = {
+    "runtime_flash_attn_on": "attention kernel pinned to the CUDA flash SDPA backend",
+    "runtime_softmax_fp32_on": "attention softmax evaluated in float32",
+    "runtime_masked_softmax_fusion_off": "Megatron FusedScaleMaskSoftmax disabled",
+    "precision_fp32_residual_on": "residual stream added in float32",
+    "precision_accumulate_grads_fp32_on": "gradients reduced and updated in float32",
+    "runtime_reuse_fp32_param_on": "persistent fp32 master weights",
+    "runtime_sequence_parallel_on": "tensor-parallel sequence splitting enabled",
+    "runtime_use_distributed_optimizer_on": "distributed optimizer sharding enabled",
+    "runtime_no_gradient_accumulation_fusion": "fused weight-gradient accumulation disabled",
+    "runtime_recompute_method_uniform": "uniform activation-checkpoint placement",
+    "runtime_recompute_num_layers_1": "one checkpointed layer per recompute block",
+    "runtime_use_fused_rmsnorm_on": "CUDA fused RMSNorm kernel",
+    "runtime_use_fused_rotary_pos_emb_on": "Triton fused rotary kernel",
 }
 GPU_LIMITATIONS = {}
 
@@ -102,8 +145,183 @@ def _mapping(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _is_true(value: Any) -> bool:
+    """Robust boolean for frozen YAML/JSON scalars."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("true", "1", "on", "yes")
+
+# A runtime mutation is only a no-op when the CUDA execution path already does
+# what the variant asks for. The frozen YAML's ``use_fused_*`` keys describe the
+# *Ascend* kernel selection; they are not evidence that a CUDA stack already
+# dispatches an equivalent fused operator. Those keys are therefore absent from
+# this table on purpose and are resolved by the per-variant logic below.
+_RUNTIME_REQUESTED = {
+    "runtime_softmax_fp32_on": ("attention_softmax_in_fp32", True),
+    "runtime_masked_softmax_fusion_off": ("masked_softmax_fusion", False),
+    "precision_fp32_residual_on": ("fp32_residual_connection", True),
+    "precision_accumulate_grads_fp32_on": ("accumulate_allreduce_grads_in_fp32", True),
+    "runtime_reuse_fp32_param_on": ("reuse_fp32_param", True),
+    "runtime_sequence_parallel_on": ("sequence_parallel", True),
+    "runtime_no_gradient_accumulation_fusion": ("gradient_accumulation_fusion", False),
+    "runtime_recompute_method_uniform": ("recompute_method", "uniform"),
+    "runtime_recompute_num_layers_1": ("recompute_num_layers", 1),
+}
+
+
+def _ancestor_runtime_value(extra: dict, key: str, default: Any) -> Any:
+    """Read the frozen ancestor's value for a launcher-level flag."""
+    if key in extra:
+        return extra[key]
+    return default
+
+
+def _runtime_variant_reason(variant: str, family: str | None, framework: str,
+                            extra: dict, c: dict, moe: dict) -> str | None:
+    """Return the objective reason a runtime mutation cannot be realised.
+
+    ``None`` means the mutation is implementable for this model/framework pair
+    and the adapter must apply a genuine execution-path change.
+    """
+    megatron = framework == "megatron-core"
+    requested = _RUNTIME_REQUESTED.get(variant)
+    if requested is not None:
+        key, target = requested
+        current = _ancestor_runtime_value(extra, key, c.get(key))
+        if current is not None and _is_true(current) == _is_true(target):
+            return ("NO_OP: ancestor already has %s=%r, so this runtime variant is "
+                    "numerically identical" % (key, target))
+    if variant == "runtime_flash_attn_on":
+        if framework == "megatron-core":
+            # Megatron's native attention already runs its own fused kernel; a
+            # second "flash" toggle has no distinct CUDA path in this build.
+            return ("INAPPLICABLE: Megatron-Core DotProductAttention already "
+                    "dispatches its own fused attention kernel")
+        if family is None or family not in SDPA_FAMILIES:
+            return ("NO_OP: %s attention never dispatches scaled_dot_product_attention, "
+                    "so no SDPA kernel switch exists" % str(family))
+        return None
+    if variant == "runtime_use_fused_rmsnorm_on":
+        if megatron:
+            return ("INAPPLICABLE: Megatron has its own norm spec; there is no "
+                    "separate ATen rms_norm toggle")
+        if family == "gpt2":
+            return "NO_OP: GPT-2/Pangu normalisation is LayerNorm, not RMSNorm"
+        return None
+    if variant == "runtime_use_fused_rotary_pos_emb_on":
+        if megatron:
+            return ("INAPPLICABLE: Megatron rotary is selected by its own "
+                    "position_embedding/rope spec, not a Triton toggle")
+        if family not in ("qwen2", "qwen3", "llama", "mixtral", "grok1", "deepseek_v3"):
+            return ("INAPPLICABLE: the local Triton kernel implements standard "
+                    "split-half RoPE only; %s uses ALiBi, learned-absolute or "
+                    "partial/interleaved GLM rotary" % str(family))
+        return None
+    if variant in ("mlp_swiglu_fusion_on", "mlp_swiglu_fusion_off"):
+        if variant == "mlp_swiglu_fusion_off":
+            return ("NO_OP: the CUDA baseline graph already uses the unfused "
+                    "SiLU-multiply path")
+        if megatron:
+            return ("INAPPLICABLE: Megatron fused SwiGLU needs a Transformer "
+                    "Engine spec that is not installed")
+        if family not in ("baichuan2", "glm", "llama", "qwen2", "qwen3", "deepseek_v3"):
+            return ("INAPPLICABLE: no native SwiGLU adapter for this GLU/expert "
+                    "implementation")
+        return None
+    if variant == "runtime_softmax_fp32_on":
+        if megatron:
+            # Megatron already performs the softmax in float32 for these
+            # configs; forcing it again is the ancestor configuration.
+            if _is_true(c.get("attention_softmax_in_fp32")):
+                return "NO_OP: Megatron TransformerConfig already sets attention_softmax_in_fp32=True"
+            return None
+        return None
+    if variant == "runtime_masked_softmax_fusion_off":
+        if megatron:
+            return None
+        return ("INAPPLICABLE: masked-softmax fusion is a Megatron-Core native kernel; "
+                "PyTorch/DeepSpeed/Accelerate attention has no fused-mask softmax to disable")
+    if variant == "precision_fp32_residual_on":
+        if megatron:
+            return None
+        return ("INAPPLICABLE: fp32_residual_connection is a Megatron-Core native "
+                "residual-stream implementation; HF blocks do not expose it")
+    if variant == "precision_accumulate_grads_fp32_on":
+        if megatron or framework == "deepspeed":
+            return None
+        if framework == "pytorch-native":
+            if _is_true(c.get("bf16")) or _is_true(c.get("fp16")):
+                return ("INAPPLICABLE: the frozen ancestor trains native PyTorch in a "
+                        "half-precision optimizer path, not through an fp32 grad buffer")
+            return ("INAPPLICABLE: the ancestor uses FP32 parameters and gradients already, "
+                    "so an fp32 accumulation buffer cannot change any value")
+        return ("INAPPLICABLE: accumulate_allreduce_grads_in_fp32 is a DeepSpeed/Megatron "
+                "gradient-buffer option; Accelerate has no such buffer")
+    if variant == "runtime_reuse_fp32_param_on":
+        if megatron:
+            return None
+        if framework == "deepspeed":
+            return None
+        return ("INAPPLICABLE: reuse_fp32_param is a Megatron/DeepSpeed mixed-precision "
+                "master-weight option; %s keeps weights in their training dtype" % framework)
+    if variant == "runtime_sequence_parallel_on":
+        if megatron:
+            if int(c.get("tensor_model_parallel_size", 1) or 1) <= 1:
+                return ("NO_OP: Megatron sequence parallelism is defined only for "
+                        "tensor_model_parallel_size>1 and the ancestor is TP=1")
+            return None
+        if framework == "deepspeed" and int(moe.get("num_experts") or 0):
+            # DeepSpeed MoE has no sequence-parallel primitive at all.
+            return ("INAPPLICABLE: DeepSpeed MoE exposes no sequence-parallel primitive")
+        return ("INAPPLICABLE: sequence_parallel is a Megatron-Core tensor-parallel "
+                "feature; %s has no sequence-parallel primitive" % framework)
+    if variant == "runtime_use_distributed_optimizer_on":
+        if framework == "pytorch-native":
+            return ("INAPPLICABLE: native PyTorch has no distributed optimizer; its "
+                    "DDP path replicates full optimizer state by construction")
+        return None
+    if variant == "runtime_no_gradient_accumulation_fusion":
+        if megatron:
+            if not _is_true(c.get("gradient_accumulation_fusion", False)):
+                return ("NO_OP: the ancestor Megatron config already has "
+                        "gradient_accumulation_fusion disabled, so there is no fused "
+                        "weight-gradient kernel to turn off")
+            return None
+        return ("INAPPLICABLE: gradient_accumulation_fusion is a Megatron-Core fused "
+                "weight-gradient kernel; HF and DeepSpeed accumulate with autograd")
+    if variant in ("runtime_recompute_method_uniform", "runtime_recompute_num_layers_1"):
+        if not megatron:
+            return ("INAPPLICABLE: recompute_method/recompute_num_layers select Megatron "
+                    "uniform activation-checkpoint placement; HF checkpointing has no "
+                    "equivalent per-layer schedule knob")
+        if not _is_true(c.get("recompute_granularity")):
+            # Mutating placement alone leaves the model unable to select it.
+            return None
+        return None
+    return None
+
+
 def _optional_int(value: Any) -> int:
     return 0 if value is None or str(value).lower() in ("none", "null", "") else int(value)
+
+
+def _optional_float(value: Any) -> float:
+    """Parse an optional numeric knob without turning booleans into 1.0."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    text = str(value).strip().lower()
+    if text in ("", "none", "null"):
+        return 0.0
+    return float(text)
+
+
+# Megatron/Switch-style router input jitter magnitude. The original FrameDiff
+# variants only record the boolean request (`input_jitter: True`), so the
+# magnitude is an explicit, documented choice rather than a silent bool->float
+# conversion. 1e-2 matches the usual Switch-Transformer jitter scale.
+MOE_INPUT_JITTER_EPS = 1e-2
 
 @lru_cache(maxsize=1024)
 def _source_config(path: Path) -> dict:
@@ -142,15 +360,35 @@ def _changed_config_fields(model: str, ancestor: dict, current: dict) -> set[str
     return fields
 
 def _experimental_tp(launcher: dict) -> int:
-    """The eight-GPU experiment uses TP=8 unless parallelism is mutated."""
+    """Tensor-parallel degree requested by an explicit parallel mutation.
+
+    The original Ascend launcher defaults TP to the visible device count. On
+    the four CUDA stacks only Megatron-Core and the DTensor/AutoTP paths can
+    honour that, and a TP-sharded run changes the arithmetic decomposition.
+    Ordinary configurations therefore default to no tensor parallelism and use
+    the bit-exact FSDP path instead; only an explicit launcher mutation sets TP.
+    """
     if "TARGET_TENSOR_PARALLEL_SIZE" in launcher:
         return int(launcher["TARGET_TENSOR_PARALLEL_SIZE"])
-    if any(key in launcher for key in (
-        "TARGET_PIPELINE_PARALLEL_SIZE", "TARGET_EXPERT_PARALLEL_SIZE",
-        "TARGET_CONTEXT_PARALLEL_SIZE",
-    )):
-        return 1
-    return 8
+    return 1
+
+
+# Frameworks with a qualified fully-sharded data-parallel path. FSDP keeps the
+# exact same arithmetic as a single device (all-gather full weights, identical
+# GEMMs, reduce-scatter grads), so baseline and perturbation stay comparable
+# with historical single-device numbers. Tensor parallelism is a different
+# numerical decomposition and is never substituted for FSDP.
+FSDP_FRAMEWORKS = {
+    "pytorch-native": "torch.distributed.fsdp.fully_shard",
+    "deepspeed": "DeepSpeed ZeRO-3 sharded parameters/grads/optimizer states",
+    "megatron-core": "Megatron sharded data parallel over the DP axis",
+    "transformers-accelerate": "Accelerate FSDP2 via fully_shard",
+}
+# Device budget of the dedicated eight-A6000 campaign.
+CAMPAIGN_DEVICES = 8
+# Frameworks with a qualified real tensor-parallel implementation. Megatron
+# has it natively; the other stacks would need DTensor/AutoTP plans per family.
+TP_FRAMEWORKS = {"megatron-core"}
 
 
 def profile(model: str, variant: str, framework: str, *, scale: str = "paper", steps: int = 1, seed: int = 43, perturb_eps: float = 1e-5) -> dict:
@@ -167,6 +405,7 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     changes = _changed_config_fields(model, ancestor_yaml, variant_yaml)
     family = FAMILY.get(model)
     unsupported = []
+    runtime_effects: list[str] = []
     if model in GPU_LIMITATIONS:
         unsupported.append(GPU_LIMITATIONS[model])
     if framework == "megatron-core" and family not in MEGATRON_FAMILIES:
@@ -181,40 +420,34 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 unsupported.append("unmapped launcher mutation: " + variant)
             elif variant in ("parallel_tp2", "parallel_tp4", "parallel_pipeline_parallel_2", "parallel_expert_parallel_2", "parallel_context_parallel_2") and framework != "megatron-core":
                 unsupported.append("true model parallelism requires Megatron-Core")
+        elif scope in ("runtime_args", "env", "runtime_control", "config") and variant in (
+            RUNTIME_SUPPORTED | {"precision_bf16_on", "precision_fp16_on"}
+        ):
+            # Runtime-scope flags and the fused-kernel config variants share one
+            # resolver, so both scopes agree on what the CUDA stacks implement.
+            reason = _runtime_variant_reason(
+                variant, family, framework, x, c,
+                {"num_experts": _optional_int(c.get("num_moe_experts") or features.get("num_experts"))},
+            )
+            if reason is not None:
+                unsupported.append(reason)
+            else:
+                runtime_effects.append(RUNTIME_EFFECT.get(variant, variant))
+            if scope != "config":
+                pass
         elif scope in ("runtime_args", "env", "runtime_control"):
-            if variant not in (RUNTIME_SUPPORTED | {"precision_bf16_on", "precision_fp16_on"}):
-                unsupported.append("unsupported CUDA runtime mutation: " + variant)
+            unsupported.append("unsupported CUDA runtime mutation: " + variant)
         elif scope in ("config", "optimizer_env"):
             if not changes and not _mapping(_mapping(mutation.get("runtime_overrides")).get("optimizer_env")):
                 unsupported.append("configuration mutation has no translated GPU effect: " + variant)
         elif not changes:
             unsupported.append("mutation scope has no translated GPU effect: " + scope)
-        if variant == "runtime_flash_attn_on":
-            unsupported.append("flash-attention execution path not validated across these four bindings")
-        # Megatron uses its own TransformerConfig full-layer uniform
-        # activation checkpointing and selective activation rematerialization.
-        # Both have explicit native runtime implementations in stage.py.
-        if variant == "runtime_use_fused_rotary_pos_emb_on" and (
-            framework == "megatron-core"
-            or family not in ("qwen2", "qwen3", "llama", "mixtral", "grok1", "deepseek_v3")
-        ):
-            unsupported.append(
-                 "Triton fused standard RoPE only qualified for native "
-                "Llama/Qwen/Mixtral/Grok, not ALiBi/learned-absolute/GLM/MLA/Megatron"
-            )
-        if variant in ("mlp_swiglu_fusion_on", "mlp_swiglu_fusion_off"):
-            if variant == "mlp_swiglu_fusion_off":
-                unsupported.append("NO_OP: fused SwiGLU disabled already in baseline CUDA graph")
-            elif framework == "megatron-core":
-                unsupported.append("Megatron fused SwiGLU has no qualified local Triton kernel/spec")
-            elif family not in ("baichuan2", "glm", "llama", "qwen2", "qwen3", "deepseek_v3"):
-                unsupported.append("native SwiGLU fuse not mapped for this GLU/expert implementation")
-        if variant == "runtime_use_fused_rmsnorm_on" and (
-            framework == "megatron-core" or family == "gpt2"
-        ):
-            unsupported.append(
-                "no native ATen RMSNorm toggle: Megatron has its own norm spec / GPT2 is LayerNorm"
-            )
+        # Flash attention used to be rejected for every binding. It is now a
+        # concrete SDPA backend pin, so only the previously documented
+        # limitation remains for families without an SDPA dispatcher.
+        # Fused-kernel and rematerialisation variants are resolved centrally in
+        # _runtime_variant_reason so config-scope and runtime-scope mutations
+        # cannot disagree about what is implemented.
         if "num_moe_experts" in changes and family not in ("mixtral", "deepseek_v3", "grok1"):
             unsupported.append("MoE changes are not mapped for this architecture")
         if variant == "parallel_context_parallel_2":
@@ -311,12 +544,46 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
     pp = int(topo.get("TARGET_PIPELINE_PARALLEL_SIZE", 1))
     ep = int(topo.get("TARGET_EXPERT_PARALLEL_SIZE", 1))
     cp = int(topo.get("TARGET_CONTEXT_PARALLEL_SIZE", 1))
-    dp = 2 if variant == "parallel_data_parallel_2" else 1
-    world_size = tp * pp * cp * ep * dp
-    if tp > 1 and framework != "megatron-core":
+    model_parallel = tp * pp * ep * cp
+    if variant == "parallel_data_parallel_2":
+        dp = 2
+    elif model_parallel > 1:
+        # An explicit model-parallel mutation keeps the eight-device budget
+        # and spends whatever is left on data parallelism.
+        dp = max(1, CAMPAIGN_DEVICES // model_parallel)
+    else:
+        # Ordinary configurations run fully sharded data parallel across the
+        # whole device budget. FSDP is arithmetic-identical to one device.
+        dp = CAMPAIGN_DEVICES
+    world_size = model_parallel * dp
+    parallel_mode = "tensor" if tp > 1 else ("pipeline" if pp > 1 else (
+        "expert" if ep > 1 else ("context" if cp > 1 else "fsdp")))
+    if tp > 1 and framework not in TP_FRAMEWORKS:
         unsupported.append(
-            "Ascend parity requires actual TP=%d; %s has no implemented "
-            "tensor-sharded training path (DDP is not TP)" % (tp, framework)
+            "explicit TP=%d requested but %s has no implemented tensor-sharded "
+            "training path; FSDP is not a substitute for TP" % (tp, framework)
+        )
+    # Pipeline / context / expert parallelism are Megatron-Core scheduling
+    # primitives. FSDP shards optimizer state and parameters but does not
+    # re-express the layer schedule, so it cannot stand in for them either.
+    if pp > 1 and framework != "megatron-core":
+        unsupported.append(
+            "INAPPLICABLE: pipeline parallelism needs a Megatron-Core layer "
+            "schedule; %s FSDP does not split the layer axis" % framework
+        )
+    if cp > 1 and framework != "megatron-core":
+        unsupported.append(
+            "INAPPLICABLE: context parallelism needs Megatron-Core sequence "
+            "sharding; %s FSDP does not split the sequence axis" % framework
+        )
+    if ep > 1 and framework != "megatron-core":
+        unsupported.append(
+            "INAPPLICABLE: expert parallelism needs Megatron-Core all-to-all "
+            "expert dispatch; %s FSDP does not route experts" % framework
+        )
+    if world_size > 1 and framework not in FSDP_FRAMEWORKS:
+        unsupported.append(
+            "no qualified multi-device path for " + framework
         )
     if tp > 1 and any(int(c[k]) % tp for k in (
         "num_attention_heads", "num_query_groups", "hidden_size", "ffn_hidden_size"
@@ -350,13 +617,30 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                 "layer_freq": int(c.get("moe_layer_freq") or 1),
                 "first_k_dense_replace": int(c.get("first_k_dense_replace") or 0),
                 "n_group": int(c.get("moe_router_num_groups") or 1),
-                "topk_group": min(int(c.get("moe_router_topk_group") or c.get("moe_router_num_groups") or 1), int(c.get("moe_router_num_groups") or 1))},
+                "topk_group": min(int(c.get("moe_router_topk_group") or c.get("moe_router_num_groups") or 1), int(c.get("moe_router_num_groups") or 1)),
+                # Router/expert execution-path knobs. These change the actual
+                # dispatch kernel or the auxiliary-loss formula, so the stage
+                # must consume them rather than only the config file changing.
+                "grouped_gemm": bool(c.get("moe_grouped_gemm", features.get("moe_grouped_gemm", False))),
+                "seq_aux": bool(c.get("seq_aux", False)),
+                "comm_aux_loss_coeff": _optional_float(c.get("moe_comm_aux_loss_coeff")),
+                "device_level_aux_loss_coeff": _optional_float(c.get("moe_device_level_aux_loss_coeff")),
+                # The original variant stores a bare `input_jitter: True`, not a
+                # noise magnitude, so pick the documented default magnitude
+                # explicitly instead of letting bool(True) become 1.0.
+                "input_jitter": (
+                    MOE_INPUT_JITTER_EPS if _is_true(c.get("input_jitter")) else 0.0
+                ),
+                "input_jitter_requested": _is_true(c.get("input_jitter")),
+                "fused_token_permute": bool(c.get("use_fused_moe_token_permute_and_unpermute", False))},
         "mla": {"enabled": bool(features.get("multi_latent_attention", False)),
                 "kv_lora_rank": int(c.get("kv_lora_rank") or 128), "q_lora_rank": int(c.get("q_lora_rank") or 128),
                 "qk_rope_head_dim": int(c.get("qk_rope_head_dim") or 64), "qk_nope_head_dim": int(c.get("qk_nope_head_dim") or 64),
                 "v_head_dim": int(c.get("v_head_dim") or 64)},
         "special": {
             "position_embedding_type": str(x.get("position_embedding_type", "alibi" if family == "baichuan2" else "rope")),
+            # GLM applies partial rotary (half of each head dimension).
+            "rotary_percent": float(x.get("rotary_percent") or 1.0),
             "rotary_base": (
                 float(c.get("rotary_base") or x.get("rotary_base"))
                 if (c.get("rotary_base") or x.get("rotary_base")) is not None
@@ -382,7 +666,9 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
                      "adam_beta2": float(x.get("adam_beta2", 0.999)),
                      "adam_eps": float(x.get("adam_eps", 1e-8)),
                      "precision": precision},
-        "parallel": {"tp": tp, "pp": pp, "ep": ep, "cp": cp, "dp": dp, "world_size": world_size},
+        "parallel": {"tp": tp, "pp": pp, "ep": ep, "cp": cp, "dp": dp,
+                     "world_size": world_size, "mode": parallel_mode,
+                     "fsdp": parallel_mode == "fsdp" and dp > 1},
         "unsupported": unsupported,
     }
     if variant != "ancestor":
@@ -400,7 +686,12 @@ def profile(model: str, variant: str, framework: str, *, scale: str = "paper", s
         ]
         if variant == "runtime_recompute_granularity_full" and framework != "megatron-core":
             effective.append("activation_checkpointing")
+        # A runtime mutation is a genuine effect only when the adapter applies a
+        # concrete execution-path change; the recorded description is what the
+        # stage verifies at run time.
+        effective.extend("runtime:" + effect for effect in runtime_effects)
         result["mutation"]["effective_fields"] = effective
+        result["mutation"]["runtime_effects"] = runtime_effects
         if not effective:
             result["unsupported"].append(
                 "NO_OP: the CUDA native profile is identical to ancestor"

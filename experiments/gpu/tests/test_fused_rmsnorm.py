@@ -45,4 +45,4 @@ def test_fused_rmsnorm_variant_runs_native_aten_kernel_forward_backward():
 def test_pangu_no_rmsnorm_is_explicitly_not_supported():
     for f in ("pytorch-native", "deepspeed", "transformers-accelerate"):
         p = profile("pangu", "runtime_use_fused_rmsnorm_on", f, scale="smoke")
-        assert any("GPT2 is LayerNorm" in x for x in p["unsupported"])
+        assert any("LayerNorm, not RMSNorm" in x for x in p["unsupported"]), p["unsupported"]

@@ -27,11 +27,18 @@ def test_dependency_in_manifest_and_actual_parallel_resource():
     tasks = _tasks()
     assert len(tasks) == 6
     assert sum(t.variant == "ancestor" for t in tasks) == 2
+    # Ordinary configurations now spend the whole eight-device budget on the
+    # bit-exact FSDP path; only an explicit TP mutation asks for tensor
+    # parallelism, and only Megatron-Core implements it.
+    anc = [t for t in tasks if t.variant == "ancestor"]
+    assert all(t.gpus_needed == 8 for t in anc)
     tp = [t for t in tasks if t.variant == "parallel_tp2"]
     assert len(tp) == 2
-    assert all(t.gpus_needed == 2 for t in tp)
     assert any(not t.unsupported for t in tp if t.framework == "megatron-core")
     assert any(t.unsupported for t in tp if t.framework == "pytorch-native")
+    # Megatron spends two devices on tensor sharding and the rest of the
+    # eight-device budget on data parallelism.
+    assert all(t.gpus_needed == 8 for t in tp if t.framework == "megatron-core")
 
 
 def test_planning_is_hardware_free_and_persists_legacy_output_contract(tmp_path):

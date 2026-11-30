@@ -133,7 +133,7 @@ def _prepare_megatron(p, device, precision):
         post_process=parallel_state.is_pipeline_last_stage(),
         share_embeddings_and_output_weights=False,
         position_embedding_type=p["special"]["position_embedding_type"],
-        rotary_percent=1.0,
+        rotary_percent=float(p["special"].get("rotary_percent") or 1.0),
         rotary_base=int(p["special"]["rotary_base"] or 10000),
     ).to(device)
     if precision != "fp32":

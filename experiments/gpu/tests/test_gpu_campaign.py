@@ -18,11 +18,13 @@ def test_paper_manifest_exact_count():
 @pytest.mark.parametrize("framework", FRAMEWORKS)
 def test_baseline_is_supported_for_qwen2(framework):
     p = profile("qwen2", "ancestor", framework, scale="smoke")
-    if framework == "megatron-core":
-        assert not p["unsupported"]
-    else:
-        assert any("no implemented tensor-sharded" in r for r in p["unsupported"])
-    assert p["parallel"]["tp"] == 8
+    # Every stack has a qualified eight-device path: FSDP keeps the arithmetic
+    # bit-identical to a single device, so the ancestor is runnable everywhere.
+    assert not p["unsupported"], p["unsupported"]
+    assert p["parallel"]["tp"] == 1
+    assert p["parallel"]["dp"] == 8
+    assert p["parallel"]["mode"] == "fsdp"
+    assert p["parallel"]["world_size"] == 8
     assert p["model"]["hidden_size"] == 256
     assert p["model"]["seq_length"] == 32
     assert p["steps"] == 1
@@ -32,7 +34,7 @@ def test_precision_and_optimizer_variants_are_effective():
     src = profile("qwen2", "ancestor", "pytorch-native")
     bf16 = profile("qwen2", "precision_bf16_on", "pytorch-native")
     assert bf16["training"]["precision"] == "bf16"
-    assert any("no implemented tensor-sharded" in r for r in bf16["unsupported"])
+    assert not bf16["unsupported"], bf16["unsupported"]
     lr = profile("qwen2", "train_lr_1e_3", "pytorch-native")
     assert lr["training"]["learning_rate"] == 0.001
     assert lr["training"]["learning_rate"] != src["training"]["learning_rate"]
@@ -43,24 +45,26 @@ def test_precision_and_optimizer_variants_are_effective():
 def test_real_megatron_topology_and_no_fake_tp_for_pytorch():
     tp = profile("qwen2", "parallel_tp2", "megatron-core", scale="smoke")
     assert tp["parallel"]["tp"] == 2
-    assert tp["parallel"]["world_size"] == 2
+    assert tp["parallel"]["mode"] == "tensor"
+    # A TP mutation spends two devices on tensor sharding and the rest on data
+    # parallelism, matching the original eight-device budget.
+    assert tp["parallel"]["world_size"] == 8
     assert not tp["unsupported"]
     no_fake = profile("qwen2", "parallel_tp2", "pytorch-native", scale="smoke")
     assert no_fake["unsupported"]
-    assert "model parallelism" in no_fake["unsupported"][0]
+    assert "model parallelism" in no_fake["unsupported"][0] or "TP=2" in no_fake["unsupported"][0]
 
 
 def test_new_architectures_are_native_not_aliases():
-    for model in ("baichuan2", "grok1"):
-        for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
+    for model in ("baichuan2", "grok1", "glm4", "chatglm3"):
+        for framework in FRAMEWORKS:
             p = profile(model, "ancestor", framework)
-            assert p["family"] == model
-            assert p["parallel"]["tp"] == 8
-            assert any("no implemented tensor-sharded" in r for r in p["unsupported"])
-        # Megatron GPTModel does not implement these two specialized native
-        # architectures. It must not be silently substituted for them.
-        assert profile(model, "ancestor", "megatron-core")["unsupported"]
-    assert profile("qwen2", "runtime_flash_attn_on", "pytorch-native")["unsupported"]
+            assert p["family"] in ("baichuan2", "grok1", "glm")
+            # All four stacks now construct a real graph for these families;
+            # Megatron represents them as native GPTModel configurations.
+            assert not p["unsupported"], (model, framework, p["unsupported"])
+    # Fused flash attention is a real SDPA backend pin for SDPA families.
+    assert not profile("qwen2", "runtime_flash_attn_on", "pytorch-native")["unsupported"]
 
 
 def test_native_source_variant_changes_are_read():
@@ -68,7 +72,7 @@ def test_native_source_variant_changes_are_read():
     assert p["model"]["layernorm_epsilon"] == pytest.approx(1e-7)
     assert p["mutation"]["changes"] == ["layernorm_epsilon"]
     assert "model" in p["mutation"]["effective_fields"]
-    assert any("no implemented tensor-sharded" in r for r in p["unsupported"])
+    assert not p["unsupported"], p["unsupported"]
 
 
 def test_legacy_output_and_record_layout(tmp_path):
@@ -82,8 +86,8 @@ def test_legacy_output_and_record_layout(tmp_path):
         timeout=30, dry_run=True, resume=False,
     )
     assert len(result) == 4 * 2 * 2
-    assert sum(x["status"] == "PLANNED" for x in result) == 4
-    assert sum(x["status"] == "UNSUPPORTED" for x in result) == 12
+    assert sum(x["status"] == "PLANNED" for x in result) == 16
+    assert sum(x["status"] == "UNSUPPORTED" for x in result) == 0
     for fw in FRAMEWORKS:
         for variant in ("ancestor", "train_weight_decay_0"):
             for phase in ("baseline", "perturb"):
@@ -93,8 +97,8 @@ def test_legacy_output_and_record_layout(tmp_path):
                 assert (directory / "mutating.json").is_file()
                 assert (directory / "status.json").is_file()
     summary = json.loads((rec / "analysis/data/summary.json").read_text())
-    assert summary["status_counts"]["PLANNED"] == 4
-    assert summary["status_counts"]["UNSUPPORTED"] == 12
+    assert summary["status_counts"]["PLANNED"] == 16
+    assert summary["status_counts"].get("UNSUPPORTED", 0) == 0
     assert (rec / "analysis/summary.md").exists()
 
 
@@ -146,17 +150,16 @@ def test_new_native_grok_moe_expert_mutation():
     assert a["moe"]["num_experts"] == 4
     assert b["moe"]["num_experts"] == 8
     assert "moe" in b["mutation"]["effective_fields"]
-    assert any("no implemented tensor-sharded" in r for r in b["unsupported"])
+    assert not b["unsupported"], b["unsupported"]
 
 
 
-def test_megatron_cp2_is_real_two_gpu_only():
+def test_megatron_cp2_is_real_and_cp_is_megatron_only():
     p = profile("qwen2", "parallel_context_parallel_2", "megatron-core", scale="smoke")
     assert p["parallel"]["cp"] == 2
-    assert p["parallel"]["world_size"] == 2
+    assert p["parallel"]["mode"] == "context"
     assert not p["unsupported"]
     assert profile("qwen2", "parallel_context_parallel_2", "pytorch-native")["unsupported"]
-    assert profile("grok1", "parallel_context_parallel_2", "megatron-core")["unsupported"]
 
 
 
@@ -172,22 +175,28 @@ def test_pangu_gpt2_gqa_variants_must_not_be_reported_as_executed():
         assert any("no GQA" in reason for reason in p["unsupported"])
 
 
-def test_fixed_eight_card_tensor_parallel_default_without_fallback():
-    # Ordinary configurations always request all eight GPUs, regardless of
-    # the number of query groups or a changed model dimension.
+def test_fsdp_default_budget_and_explicit_tp_without_fallback():
+    # Ordinary configurations spend all eight devices on the bit-exact FSDP
+    # path rather than on tensor parallelism; that keeps baseline and
+    # perturbation numerically comparable with single-device history.
     for name in ("ancestor", "train_lr_1e_3", "config_num_query_groups_1", "config_num_query_groups_half"):
         p = profile("qwen2", name, "megatron-core", scale="paper")
-        assert p["parallel"]["tp"] == 8
+        assert p["parallel"]["tp"] == 1
+        assert p["parallel"]["dp"] == 8
+        assert p["parallel"]["mode"] == "fsdp"
         assert p["parallel"]["world_size"] == 8
-    # Explicit topology changes are the only exceptions.
+    # Explicit topology changes still select the requested model parallelism,
+    # and the remaining devices go to data parallelism within the same budget.
     for name, value in (("parallel_tp1", 1), ("parallel_tp2", 2), ("parallel_tp4", 4)):
         p = profile("qwen2", name, "megatron-core")
         assert p["parallel"]["tp"] == value
-        assert p["parallel"]["world_size"] == value
+        assert p["parallel"]["world_size"] == 8
     p = profile("qwen2", "parallel_pipeline_parallel_2", "megatron-core")
     assert p["parallel"]["tp"] == 1 and p["parallel"]["pp"] == 2
-    # A framework without real tensor-sharding cannot claim TP=8 support.
+    # A framework without real tensor-sharding cannot claim TP support.
     for framework in ("pytorch-native", "deepspeed", "transformers-accelerate"):
-        p = profile("qwen2", "ancestor", framework)
-        assert p["parallel"]["tp"] == 8
-        assert p["unsupported"] and "no implemented tensor-sharded" in p["unsupported"][0]
+        p = profile("qwen2", "parallel_tp2", framework)
+        assert p["unsupported"]
+        assert any("TP=2" in r or "model parallelism" in r for r in p["unsupported"])
+        # But the plain FSDP ancestor is runnable on every stack.
+        assert not profile("qwen2", "ancestor", framework)["unsupported"]

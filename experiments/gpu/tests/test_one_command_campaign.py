@@ -57,16 +57,20 @@ def test_changed_frozen_inputs_or_runtime_options_fail_closed(tmp_path, capsys):
 def test_strict_mode_never_accepts_unsupported_as_numerical_pass(tmp_path, monkeypatch):
     root = tmp_path / "strict"
     monkeypatch.setattr(campaign, "_check_gpus", lambda *a: pytest.fail("strict reached GPU"))
+    # recompute_method is a Megatron uniform-placement knob with no HF
+    # equivalent, so it stays objectively unsupported and exercises the gate.
     result = campaign.main([
         "--root", str(root), "--models", "qwen2",
         "--frameworks", "pytorch-native",
-        "--variants", "runtime_flash_attn_on",
-        "--scale", "smoke", "--gpus", "0",
+        "--variants", "runtime_recompute_method_uniform",
+        "--scale", "smoke", "--gpus", "0,1,2,3,4,5,6,7",
         "--require-all-supported",
     ])
     assert result == 1
     frozen = json.loads((root / "records/plan/manifest.json").read_text())
-    assert frozen["status_counts"]["UNSUPPORTED"] == 2
+    # The mutated variant is objectively unsupported (Megatron-only recompute
+    # placement knob), while its FSDP ancestor remains runnable.
+    assert frozen["status_counts"]["UNSUPPORTED"] == 1
 
 
 def test_launcher_lock_refuses_concurrent_same_root(tmp_path):
