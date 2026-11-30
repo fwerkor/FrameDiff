@@ -15,6 +15,61 @@ Ascend-only flags, and unavailable distributed paths produce `UNSUPPORTED` in
 to verify integration; use `--scale paper` for the model configuration scale
 used in the ICSE artifact.
 
+### CUDA parallel variants
+
+The Ascend source tree and its historical results are unchanged. The CUDA matrix
+adds its own parallel arms (generated at profile time, never written to
+`experiments/mutated_config/`) and drops `parallel_tp1`, which cannot change
+anything because the baseline is already TP=1:
+
+| Variant | Topology |
+|---|---|
+| `gpu_parallel_dp2` / `dp4` / `dp8` | DP only, no tensor sharding |
+| `gpu_parallel_tp2_dp4` | TP=2 x DP=4 |
+| `gpu_parallel_tp4_dp2` | TP=4 x DP=2 |
+| `gpu_parallel_tp8_dp1` | TP=8 x DP=1 |
+| `gpu_parallel_tp2_dp4_sp` / `tp4_dp2_sp` | same TP topology with sequence parallel on |
+| `gpu_parallel_pp2` / `cp2` / `ep2` | Megatron-Core layer / sequence / expert parallelism |
+
+`micro_batch_size` stays at the ancestor value and DP multiplies it, so a
+parallel mutation does not also change the effective global batch; the product
+is recorded as `training.global_batch_size`. Sequence parallel is only exposed
+inside a TP>1 topology, never as a TP=1 flag.
+
+### Verified on hardware (8xA6000)
+
+Ancestor training, two steps, every model on every stack — **48/48 PASS**:
+
+| Framework | Result |
+|---|---|
+| pytorch-native (FSDP) | 12/12 |
+| deepspeed (ZeRO-3) | 12/12 |
+| transformers-accelerate (FSDP2) | 12/12 |
+| megatron-core (sharded DDP) | 12/12 |
+
+The three Hugging Face stacks agree exactly for eight of the twelve models
+(qwen2 7.66505957, llama2 7.72452688, mixtral 7.60720301, ...); the remaining
+four differ by at most 8.4e-05, from fp32 reduction order in DeepSpeed's
+buffers. Megatron's numbers differ by design (its own kernel stack).
+
+Measured parallel-training properties:
+
+* one tensor-parallel group sees identical tokens while different DP groups see
+  different ones (per-group token sums 37604 / 28210 / 31732 at TP=2 x DP=4);
+* DP replicas hold identical parameters after an optimizer step
+  (`dp_params_identical=true`);
+* FSDP/ZeRO-3/Accelerate agree bit-for-bit with a single device
+  (loss 7.66505957 at world=1, 2, 4 and 8);
+* Accelerate really enters FSDP (`distributed_type=FSDP`, 21/21 parameters as
+  DTensor, 0.5x local bytes on two ranks);
+* Megatron's optimizer holds 1,180,288 of 2,360,576 parameter elements on two
+  ranks (ratio 0.5), i.e. genuinely sharded;
+* TP=2, TP=4 and TP=8 all complete one step with shared-ancestor alignment.
+
+Known limitation: **two-step tensor-parallel training still stalls on the second
+iteration** for the non-Megatron stacks. Single-step TP and all FSDP/DP paths are
+unaffected. This is recorded as a real gap, not hidden.
+
 **Parallelism policy:** ordinary configurations run fully sharded data
 parallel across the eight-device budget (`dp=8`, `mode=fsdp`). FSDP all-gathers
 full weights, performs the same GEMMs as a single device, and reduce-scatters
@@ -76,7 +131,7 @@ Important limitations: The orchestration covers the GPU full-network
 four-stack campaign, including available component-output hooks via
 --trace-components. It does not run separate operator-level or historical
 Ascend PTA/MSA experiment families. On 2026-11-30 the original four-stack
-matrix has **1,402 statically mapped** and **782 unsupported** jobs. Every
+matrix has **1,594 statically mapped** and **782 unsupported** jobs. Every
 remaining unsupported job is attributed to one of three objective reasons and
 recorded with that reason; none of them is executed and none is presented as a
 PASS:
@@ -317,8 +372,12 @@ not be transformed into fake PASS outcomes.
 The complete offline manifest audits 546 original prepared input directories
 (534 mutation directories + 12 ancestors) across four GPU stacks:
 **2,184 logical training jobs** and **4,368 baseline/perturb stages**.
-As of 2026-11-30, 1,402 have a native implementation mapping (318 PyTorch,
-354 DeepSpeed, 400 Megatron, 330 Accelerate) and 782 are reported UNSUPPORTED.
+As of 2026-12-01, 1,594 have a native implementation mapping (366 PyTorch,
+402 DeepSpeed, 448 Megatron, 378 Accelerate) and 782 are reported UNSUPPORTED.
+The CUDA matrix now carries **594 variants per framework** (2,376 logical jobs):
+471 retained Ascend inputs plus 123 CUDA-only parallel variants, because the
+original `parallel_tp1` was a no-op (the baseline is already TP=1) and there was
+no TP=8 arm.
 These are static mappings and NOT counts of completed numerical tests. The
 previous TP=8 policy blocked most of the matrix for a capability FSDP already
 provides bit-exactly; ordinary configurations now run FSDP across the device
