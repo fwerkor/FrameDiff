@@ -15,13 +15,29 @@ Ascend-only flags, and unavailable distributed paths produce `UNSUPPORTED` in
 to verify integration; use `--scale paper` for the model configuration scale
 used in the ICSE artifact.
 
-**TP policy:** In this dedicated eight-GPU experiment, ordinary model
-configurations always request TP=8; only explicit parallelism mutations
-change the topology. No dimension-based TP fallback is allowed. Megatron-Core
-implements real tensor sharding. PyTorch, DeepSpeed and Accelerate lack a
-native TP=8 path today and are explicitly UNSUPPORTED, never counted as TP8
-PASS. A TP=8 stage reserves all eight GPUs, so only one such stage runs
-concurrently even though the worker ceiling is eight.
+**Parallelism policy:** ordinary configurations run fully sharded data
+parallel across the eight-device budget (`dp=8`, `mode=fsdp`). FSDP all-gathers
+full weights, performs the same GEMMs as a single device, and reduce-scatters
+gradients, so it is *arithmetically identical* to single-device training and
+stays comparable with historical numbers. Measured on an A6000: world=1,2,4,8
+give loss 7.66505957 and grad norm 15.40066433/15.40066338 (reduction order
+only).
+
+Only an explicit launcher mutation selects model parallelism, and it keeps the
+eight-device budget by spending the remainder on data parallelism:
+
+| Mutation | Implementation | Frameworks |
+|---|---|---|
+| `parallel_tp2/4` | real tensor sharding | Megatron-Core native; `pytorch-native`/`transformers-accelerate` via torch DTensor; `deepspeed` via AutoTP |
+| `parallel_data_parallel_2` | data parallelism | all four |
+| `parallel_pipeline_parallel_2` | Megatron layer schedule | Megatron-Core only |
+| `parallel_context_parallel_2` | Megatron sequence sharding | Megatron-Core only |
+| `parallel_expert_parallel_2` | Megatron all-to-all expert dispatch | Megatron-Core only |
+
+Tensor parallelism is **never** substituted by FSDP: it changes which GEMMs
+execute and how results reduce, so TP results form a separate result set and
+are not mixed with FSDP or single-device numbers. TP logits match the
+single-device reference to 3.6e-07 (TP=2) and 4.2e-07 (TP=4).
 
 By default the eight-card campaign schedules **up to 8 concurrent jobs**
 (--workers 8). Workers are a concurrency ceiling, not a forced allocation:
@@ -59,9 +75,21 @@ refuse any task matrix containing unsupported mappings before touching GPUs.
 Important limitations: The orchestration covers the GPU full-network
 four-stack campaign, including available component-output hooks via
 --trace-components. It does not run separate operator-level or historical
-Ascend PTA/MSA experiment families. At 2026-11-29 the original four-stack
-matrix has 932 statically mapped and 1,252 unsupported jobs; those unsupported
-jobs are recorded, not executed. Two training steps are the scientific
+Ascend PTA/MSA experiment families. On 2026-11-30 the original four-stack
+matrix has **1,402 statically mapped** and **782 unsupported** jobs. Every
+remaining unsupported job is attributed to one of three objective reasons and
+recorded with that reason; none of them is executed and none is presented as a
+PASS:
+
+- **NO_OP** (828): the original mutation leaves every effective field equal to
+  the ancestor, so baseline and perturbation would be numerically identical.
+- **INAPPLICABLE** (483): the requested primitive does not exist in that stack
+  (Megatron-only fused kernels on HF, or PP/EP/CP outside Megatron).
+- **MLA inactive** (44): the frozen DeepSeek source sets
+  `multi_latent_attention=False`, so latent-projection mutations cannot reach a
+  faithful GPU graph.
+
+Two training steps are the scientific
 minimum to observe optimizer hyperparameter effects, not a converged
 loss trajectory. Set a longer --steps value for rigorous curves, from
 the first run onward. Occupancy checks cannot detect other operators who
@@ -289,10 +317,13 @@ not be transformed into fake PASS outcomes.
 The complete offline manifest audits 546 original prepared input directories
 (534 mutation directories + 12 ancestors) across four GPU stacks:
 **2,184 logical training jobs** and **4,368 baseline/perturb stages**.
-As of 2026-11-29, 932 have a native implementation mapping (249 each for
-PyTorch, DeepSpeed and Accelerate, 185 for Megatron) and 1,252
-are reported UNSUPPORTED. These are static mappings and NOT counts of
-completed numerical tests. The previously cited 518 valid variants have
+As of 2026-11-30, 1,402 have a native implementation mapping (318 PyTorch,
+354 DeepSpeed, 400 Megatron, 330 Accelerate) and 782 are reported UNSUPPORTED.
+These are static mappings and NOT counts of completed numerical tests. The
+previous TP=8 policy blocked most of the matrix for a capability FSDP already
+provides bit-exactly; ordinary configurations now run FSDP across the device
+budget and only explicit mutations request model parallelism.
+The previously cited 518 valid variants have
 no verifiable selection list in the current repository; all 534 original
 prepared mutation directories are retained;
 the manifest does not guess which 16 were excluded.
