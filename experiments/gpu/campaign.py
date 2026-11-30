@@ -391,10 +391,12 @@ def main(argv: list[str] | None = None) -> int:
             environment_versions = _check_frameworks(manifest, frameworks)
             _check_gpus(manifest["gpu_ids"])
             free = shutil.disk_usage(root).free
-            # Require headroom for the frozen plan rather than a flat constant,
-            # so a large matrix cannot fill the volume halfway through.
+            # Require headroom proportional to the frozen plan, so a large matrix
+            # cannot fill the volume halfway through. A small plan needs only a
+            # small margin: a flat multi-gigabyte floor would reject a two-task
+            # dry qualification on a normal CI runner.
             needed = int(manifest.get("estimated_output_bytes", 0))
-            required = max(20 * 1024 ** 3, int(needed * 1.25))
+            required = max(512 * 1024 ** 2, int(needed * 1.25))
             if free < required:
                 raise RuntimeError(
                     "insufficient free space at %s: %.1f GiB free, plan needs about "
