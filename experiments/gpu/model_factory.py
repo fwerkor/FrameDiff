@@ -289,7 +289,12 @@ def _configure_gated_mlp(model, p):
         elif p["family"] == "deepseek_v3":
             if not hasattr(mlp, "experts"):
                 raise RuntimeError("unexpected DeepSeek-V3 MoE expert layout")
-            mlp.experts = UngatedPackedExperts(mlp.experts)
+            if isinstance(mlp.experts, nn.ModuleList):
+                mlp.experts = nn.ModuleList(
+                    UngatedMLP(expert) for expert in mlp.experts
+                )
+            else:
+                mlp.experts = UngatedPackedExperts(mlp.experts)
             if getattr(mlp, "shared_experts", None) is not None:
                 mlp.shared_experts = UngatedMLP(mlp.shared_experts)
             count += 1
