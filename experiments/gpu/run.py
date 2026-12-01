@@ -222,6 +222,14 @@ def _prepare_stage(p: dict, stage_name: str, records_root: Path):
     shutil.copy2(source_json, r / "mutating.json")
     return r
 
+def _free_port() -> int:
+    """Pick an unused localhost port for the torchrun rendezvous."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
 def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, shared_path: Path, *,
                 python_exec: str, timeout: int, dry_run: bool, resume: bool) -> dict:
     label = p["framework"] + "-" + phase
@@ -251,7 +259,17 @@ def _call_stage(p: dict, phase: str, stage_output: Path, stage_records: Path, sh
     profile_json = stage_records / "config.json"
     command = [python_exec]
     if p["parallel"]["world_size"] > 1:
-        command += ["-m", "torch.distributed.run", "--standalone", "--nproc_per_node", str(p["parallel"]["world_size"])]
+        # ``--standalone`` resolves the rendezvous address from the hostname,
+        # which fails on nodes whose hostname maps to a non-local address (the
+        # TCPStore then never accepts a connection). Bind the rendezvous to
+        # localhost explicitly; every worker is on this node.
+        command += [
+            "-m", "torch.distributed.run",
+            "--nnodes", "1",
+            "--nproc_per_node", str(p["parallel"]["world_size"]),
+            "--master_addr", "127.0.0.1",
+            "--master_port", str(_free_port()),
+        ]
     command += ["-m", "experiments.gpu.stage", "--profile", str(profile_json),
                 "--phase", phase, "--output", str(stage_output), "--records", str(stage_records),
                 "--shared", str(shared_path)]

@@ -81,6 +81,16 @@ exercises the optimizer update:
 | `pp2` / `cp2` | megatron-core | PASS 7.66505957 / 7.66505957 |
 | `ep2` | megatron-core | PASS 7.63882637 (different router arithmetic) |
 
+### Perturb phase under sharded parallelism (known gap)
+
+The official pipeline (`python -m experiments.gpu.run run`) passes every
+baseline stage. The **perturbation** stage currently fails on FSDP-sharded
+models: adding the epsilon offset to a sharded embedding output produces a
+"MaskBuffer has been materialized with conflicting data" error inside the HF
+block. Baseline results and all parallelism arms are unaffected, and the
+perturbation path works at world size 1. This is recorded as an open defect
+rather than worked around by skipping the perturbation.
+
 An earlier revision of this document reported a two-step TP stall. That was a
 diagnosis error: the harness ran the ancestor and the variant in one process,
 and `train()` tears down the process group when it returns, so the second

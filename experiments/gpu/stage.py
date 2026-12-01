@@ -235,6 +235,46 @@ def _component_output_root(stage_output: Path) -> Path:
     return output_root.parent / "records" / "res" / "component_level"
 
 
+def _primary_tensor_path(stage_output, component, step, profile):
+    """Locate the component tensor written to the output tree, if any."""
+    from .stage_artifacts import COMPONENT_IDS
+    import re as _re
+    component_id = COMPONENT_IDS.get(component)
+    safe = _re.sub(r"[^A-Za-z0-9_.=-]", "_", component)
+    if not stage_output.is_dir():
+        return None
+    matches = sorted(stage_output.glob("*_c%s_%s_forward_output.pt" %
+                                      (component_id if component_id is not None else "none", safe)))
+    return matches[0] if matches else None
+
+
+def _relink_records_tensors(stage_output, *, profile):
+    """Replace records-side component tensors with links to the output copies."""
+    from .stage_artifacts import COMPONENT_IDS
+    import re as _re
+    base = _component_output_root(stage_output)
+    for component, component_id in COMPONENT_IDS.items():
+        safe = _re.sub(r"[^A-Za-z0-9_.=-]", "_", component)
+        sources = sorted(stage_output.glob(
+            "*_c%s_%s_forward_output.pt" % (component_id, safe)))
+        if not sources:
+            continue
+        source = sources[0]
+        target = (base / "rq1_diff" / component / profile["model_name"]
+                  / profile["variant_name"]
+                  / ("iter_000_%s_output.pt" % profile["framework"]))
+        if not target.exists():
+            continue
+        try:
+            if os.path.samefile(source, target):
+                continue
+            target.unlink()
+            os.link(source, target)
+        except OSError:
+            # A copy already exists (or linking is unsupported); keep it.
+            continue
+
+
 def _save_component_trace(samples, *, stage_output, stage_records, phase, step, profile):
     import torch
     base = _component_output_root(stage_output)
@@ -244,7 +284,20 @@ def _save_component_trace(samples, *, stage_output, stage_records, phase, step, 
         baseline_file = path / ("iter_%03d_%s_output.pt" % (step, profile["framework"]))
         if phase == "baseline":
             path.mkdir(parents=True, exist_ok=True)
-            torch.save(data, baseline_file)
+            # The same tensor is already written under output/ by
+            # stage_artifacts. Link it instead of storing a second physical copy:
+            # the records tree keeps the Ascend directory contract without
+            # doubling the campaign's disk footprint.
+            source = _primary_tensor_path(stage_output, name, step, profile)
+            if source is not None and source.exists():
+                try:
+                    if baseline_file.exists():
+                        baseline_file.unlink()
+                    os.link(source, baseline_file)
+                except OSError:
+                    torch.save(data, baseline_file)
+            else:
+                torch.save(data, baseline_file)
         else:
             rq2 = base / "rq2_meta" / name / ("sigma_%s" % profile["perturb_eps"]) / profile["model_name"] / profile["variant_name"]
             rq2.mkdir(parents=True, exist_ok=True)
@@ -257,7 +310,8 @@ def _save_component_trace(samples, *, stage_output, stage_records, phase, step, 
                     baseline_rq2 = rq2 / ("iter_%03d_%s_baseline.pt" % (step, profile["framework"]))
                     if not baseline_rq2.exists():
                         try:
-                            import os
+                            # Module-level ``os`` is already imported; a local
+                            # import here shadowed it for the whole function.
                             os.link(baseline_file, baseline_rq2)
                         except OSError:
                             import shutil
@@ -873,7 +927,29 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             attention_ctx = attention_context() if attention_context else nullcontext()
             with context, attention_ctx:
                 if eps:
-                    embeds = inner.get_input_embeddings()(tokens) + eps
+                    from torch.distributed.tensor import DTensor
+                    # Under FSDP/DTensor the embedding output is a DTensor; the
+                    # perturbation must be applied in the same space, otherwise
+                    # adding a plain scalar-bearing Tensor to it raises
+                    # "mixed torch.Tensor and DTensor". ``to_local`` would lose
+                    # the shard, so add on the DTensor itself.
+                    embedding = inner.get_input_embeddings()
+                    weight = getattr(embedding, "weight", None)
+                    if isinstance(weight, DTensor):
+                        # An FSDP-sharded embedding weight is a DTensor and
+                        # ``aten.embedding`` refuses a plain index Tensor, but
+                        # handing a DTensor to the HF block then breaks its own
+                        # scalar resealing. Gather the weight for this lookup and
+                        # pass the block a plain local embedding: FSDP re-shards
+                        # it for the backward pass.
+                        from torch.distributed.tensor import Replicate
+                        index = DTensor.from_local(
+                            tokens, device_mesh=weight.device_mesh,
+                            placements=(Replicate(),),
+                        )
+                        embeds = embedding(index).to_local() + eps
+                    else:
+                        embeds = embedding(tokens) + eps
                     outputs = model(inputs_embeds=embeds, labels=labels, use_cache=False)
                 else:
                     outputs = model(input_ids=tokens, labels=labels, use_cache=False)
@@ -976,6 +1052,11 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             perturb_site=perturb_site if eps else "none",
             components=native_component_samples,
         )
+        if p.get("trace_components"):
+            # The output-tree tensors only exist now, so replace the records-side
+            # copies with hard links. Both directory contracts survive while the
+            # campaign stores each component tensor exactly once.
+            _relink_records_tensors(stage_output, profile=p)
         # Persist the *actual* runtime versions and hardware used by each
         # training stage, not simply the intended framework's package names.
         import importlib.metadata
