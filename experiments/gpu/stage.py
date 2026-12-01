@@ -149,6 +149,23 @@ def _write_csv(path, columns, records):
         writer.writerows(records)
 
 
+def _install_embedding_perturbation(model, framework: str, eps: float):
+    """Inject the same differentiable perturbation inside the normal forward."""
+    core = _identity(model)
+    if framework == "megatron-core":
+        # A pipeline's non-first stages intentionally have no embedding.
+        embedding = getattr(core, "embedding", None)
+        if embedding is None and hasattr(core, "module"):
+            embedding = getattr(core.module, "embedding", None)
+        if embedding is None:
+            return None
+    else:
+        embedding = core.get_input_embeddings()
+        if embedding is None:
+            raise RuntimeError("missing input embedding for perturbation")
+    return embedding.register_forward_hook(lambda _module, _args, out: out + eps)
+
+
 def _component_modules(model, framework):
     """Map actual first-layer native modules into the original 7-component taxonomy."""
     core = _identity(model)
@@ -843,6 +860,9 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
         attention_softmax_patch = None
 
     eps = float(p["perturb_eps"]) if phase == "perturb" else 0.0
+    perturb_site = ("Megatron word embedding output" if framework == "megatron-core"
+                    else "HF input embedding activations")
+    hook = _install_embedding_perturbation(model, framework, eps) if eps else None
     component_samples = {}
     component_hooks = []
     if p.get("trace_components") and rank == 0:
@@ -856,17 +876,6 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
             component_hooks.append(component_module.register_forward_hook(_capture))
     records = []
     sampled = None
-    perturb_site = "HF input embedding activations"
-    hook = None
-    if framework == "megatron-core" and eps:
-        # Megatron's native GPTModel does not accept inputs_embeds. Inject
-        # at its first embedding output and record the distinct insertion site.
-        perturb_site = "Megatron word embedding output"
-        model_core = model.module if hasattr(model, "module") else model
-        if getattr(model_core, "embedding", None) is not None:
-            # With pipeline parallelism only the first stage owns embeddings.
-            # Its perturbed activation is transmitted to the last stage.
-            hook = model_core.embedding.register_forward_hook(lambda _m, _a, out: out + eps)
     torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
     m = p["model"]
@@ -918,41 +927,15 @@ def train(p, phase: str, stage_output: Path, stage_records: Path, shared_path: P
                 probe = loss.detach().float().reshape(1)
         else:
             from contextlib import nullcontext
-            inner = _identity(model)
-            if framework == "deepspeed":
-                inner = model.module
             precision = p["training"]["precision"]
             native_amp = framework == "pytorch-native" and precision in ("fp16", "bf16")
             context = torch.autocast("cuda", dtype=_dtype(torch, precision)) if native_amp else nullcontext()
             attention_ctx = attention_context() if attention_context else nullcontext()
             with context, attention_ctx:
-                if eps:
-                    from torch.distributed.tensor import DTensor
-                    # Under FSDP/DTensor the embedding output is a DTensor; the
-                    # perturbation must be applied in the same space, otherwise
-                    # adding a plain scalar-bearing Tensor to it raises
-                    # "mixed torch.Tensor and DTensor". ``to_local`` would lose
-                    # the shard, so add on the DTensor itself.
-                    embedding = inner.get_input_embeddings()
-                    weight = getattr(embedding, "weight", None)
-                    if isinstance(weight, DTensor):
-                        # An FSDP-sharded embedding weight is a DTensor and
-                        # ``aten.embedding`` refuses a plain index Tensor, but
-                        # handing a DTensor to the HF block then breaks its own
-                        # scalar resealing. Gather the weight for this lookup and
-                        # pass the block a plain local embedding: FSDP re-shards
-                        # it for the backward pass.
-                        from torch.distributed.tensor import Replicate
-                        index = DTensor.from_local(
-                            tokens, device_mesh=weight.device_mesh,
-                            placements=(Replicate(),),
-                        )
-                        embeds = embedding(index).to_local() + eps
-                    else:
-                        embeds = embedding(tokens) + eps
-                    outputs = model(inputs_embeds=embeds, labels=labels, use_cache=False)
-                else:
-                    outputs = model(input_ids=tokens, labels=labels, use_cache=False)
+                # Keep the native input_ids path in both phases. The embedding
+                # hook adds epsilon inside the wrapped model's forward, after
+                # the framework has unsharded its parameters.
+                outputs = model(input_ids=tokens, labels=labels, use_cache=False)
                 # Custom native graphs return a mapping so DeepSpeed ZeRO-3 can
                 # locate its hook tensors; HF models return an object with
                 # attributes. Accept both.

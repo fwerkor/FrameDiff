@@ -81,27 +81,28 @@ exercises the optimizer update:
 | `pp2` / `cp2` | megatron-core | PASS 7.66505957 / 7.66505957 |
 | `ep2` | megatron-core | PASS 7.63882637 (different router arithmetic) |
 
-### Perturb phase under sharded parallelism (open defect)
+### Perturb phase under sharded parallelism
 
-The official pipeline (`python -m experiments.gpu.run run`) passes every
-baseline stage, and every parallelism arm passes two steps. The
-**perturbation** stage still fails once the model is sharded by FSDP:
+Perturbation is injected through an embedding output hook inside the normal
+model forward. Both phases use the same input_ids path; the sharded backend
+owns parameter materialization and the perturbation remains differentiable.
+Calling the embedding separately and passing inputs_embeds bypassed this
+lifecycle and caused the previous MaskBuffer materialization error.
 
-    RuntimeError: MaskBuffer has been materialized with conflicting data
+On 8xA6000, Qwen2 smoke-scale ancestor baseline and perturbation passed two
+steps on all four frameworks with component tracing enabled. PyTorch FSDP,
+DeepSpeed ZeRO-3 and Accelerate FSDP2 produced identical first/second losses
+(7.68019295 / 7.66505957 baseline, 7.68016911 / 7.66500950 perturb).
+Megatron's baseline losses were 7.65378761 / 7.63882637 and perturb losses
+7.65379524 / 7.63875675. The recorded mean absolute embedding delta was
+approximately 1e-5 in every framework, confirming the hook really applied
+the perturbation. These are smoke-scale qualification results, not the full
+paper-scale matrix.
 
-Scope and what was tried:
-
-* Baseline stages are unaffected; `perturb` works at world size 1.
-* The failure is specific to feeding `inputs_embeds` into an FSDP-sharded
-  model. Computing the embedding under `no_grad` from a gathered weight, lifting
-  the input ids to a `Replicate` DTensor, localising the embedding output before
-  the HF block, and passing an explicit causal mask were all attempted; the same
-  error remains.
-* The message is raised from compiled code, not from any installed `.py` file,
-  so it cannot be patched from this repository.
-
-This is recorded as an open defect. It is not worked around by skipping the
-perturbation or by reporting a baseline number as the pair result.
+The single-node launcher also uses c10d rendezvous at 127.0.0.1:0 with an
+explicit local address of 127.0.0.1. This avoids the free-port probe race
+and the nonlocal-hostname rendezvous hang observed on unist2. Accelerate
+was requalified with this launcher after an earlier EADDRINUSE failure.
 
 An earlier revision of this document reported a two-step TP stall. That was a
 diagnosis error: the harness ran the ancestor and the variant in one process,
