@@ -81,15 +81,27 @@ exercises the optimizer update:
 | `pp2` / `cp2` | megatron-core | PASS 7.66505957 / 7.66505957 |
 | `ep2` | megatron-core | PASS 7.63882637 (different router arithmetic) |
 
-### Perturb phase under sharded parallelism (known gap)
+### Perturb phase under sharded parallelism (open defect)
 
 The official pipeline (`python -m experiments.gpu.run run`) passes every
-baseline stage. The **perturbation** stage currently fails on FSDP-sharded
-models: adding the epsilon offset to a sharded embedding output produces a
-"MaskBuffer has been materialized with conflicting data" error inside the HF
-block. Baseline results and all parallelism arms are unaffected, and the
-perturbation path works at world size 1. This is recorded as an open defect
-rather than worked around by skipping the perturbation.
+baseline stage, and every parallelism arm passes two steps. The
+**perturbation** stage still fails once the model is sharded by FSDP:
+
+    RuntimeError: MaskBuffer has been materialized with conflicting data
+
+Scope and what was tried:
+
+* Baseline stages are unaffected; `perturb` works at world size 1.
+* The failure is specific to feeding `inputs_embeds` into an FSDP-sharded
+  model. Computing the embedding under `no_grad` from a gathered weight, lifting
+  the input ids to a `Replicate` DTensor, localising the embedding output before
+  the HF block, and passing an explicit causal mask were all attempted; the same
+  error remains.
+* The message is raised from compiled code, not from any installed `.py` file,
+  so it cannot be patched from this repository.
+
+This is recorded as an open defect. It is not worked around by skipping the
+perturbation or by reporting a baseline number as the pair result.
 
 An earlier revision of this document reported a two-step TP stall. That was a
 diagnosis error: the harness ran the ancestor and the variant in one process,
