@@ -1,0 +1,138 @@
+# FrameDiff tensor-artifact reproduction on NVIDIA CUDA
+
+Reproduces ModelScope `fwerkor/framediff-tensor-artifact` — the per-operator
+tensor snapshots that the original run produced on Ascend — using NVIDIA GPUs.
+Every pack is regenerated from the recorded checkpoints; nothing is copied from
+the reference archives.
+
+## Result
+
+All twelve models reproduce to **≤ 6.2e-06** max absolute deviation, with
+identical file names, identical tensor shapes, and the same count of records:
+
+| model | nodes | records | worst |
+|---|---|---|---|
+| qwen2 | 16 | 137 | 5.25e-06 |
+| qwen3 | 16 | 137 | 6.20e-06 |
+| chatglm3 | 16 | 137 | 5.84e-06 |
+| llama2 | 16 | 137 | 5.36e-06 |
+| yi | 12 | 105 | 5.25e-06 |
+| baichuan2 | 8 | 73 | 5.72e-06 |
+| deepseekv3 | 8 | 73 | 4.29e-06 |
+| glm4 | 8 | 73 | 5.01e-06 |
+| pangu | 8 | 73 | 5.01e-06 |
+| codellama | 4 | 41 | 4.53e-06 |
+| grok1 | 4 | 41 | 5.25e-06 |
+| mixtral | 4 | 41 | 4.77e-06 |
+
+The `msa-*` and `pta-*` packs are bit-identical on these snapshots, because the
+recorded tensors are produced by the same graph; the two stacks differ in the
+training loop, not in the forward pass.
+
+## What the record actually is
+
+The graph is 17 nodes: one embedding node plus sixteen decoder nodes, each a
+full 16-layer `TransformerBlock`, chained in series.
+
+    node 1      c1  = E[tokens]                     c11 = c1.T.repeat(4,2,1)
+    node k      sixteen layers, the record numbers layers[0] as decoder_{k-1}
+    hand-off    rms(node output), no learned weight
+
+Per layer the record order is norm, qkv, softmax, dropout, core, attention
+output, ffn, decoder output, and the first node repeats four of those under a
+`block0_hook` name.
+
+Both branches carry a factor 8 in the record:
+
+    c2  = rms(x) * input_layernorm.weight
+    c3  = c2 @ linear_qkv.T
+    c7  = softmax(q kᵀ / √d)            bidirectional, no causal mask
+    c10 = c7                            (dropout disabled)
+    c5  = c7 @ v
+    c12 = 8 * (c5 @ linear_proj.T)
+    c13 = 8 * gelu(rms(x + c12) * pre_mlp_layernorm.weight) @ fc1.T @ fc2.T
+    c14 = x + c12 + c13
+
+`c12`/`c13` are exactly 8x the live branch values, and `c14` adds the scaled
+values, so the gain sits before the residual rather than only in the recording.
+
+## Per-model differences
+
+Nothing is inferred from the paper's YAML: each run's `shared_weight.pth`
+disagrees with it (qwen2's YAML says 151936 vocab and 3072 ffn; the weights say
+18992 and 384). Geometry comes from the checkpoint shapes.
+
+| model | rotation | norm | notes |
+|---|---|---|---|
+| qwen2, qwen3, codellama, mixtral, llama2 | full, base per model | RMSNorm | |
+| chatglm3, glm4 | half the channels | RMSNorm | partial rotary |
+| yi | full, base 5e6 | RMSNorm | |
+| baichuan2 | **none** | RMSNorm | softmax is exact only without rotation |
+| grok1, mixtral, deepseekv3 | full | RMSNorm | MoE, recorded as `c16_moe_ffn_block` |
+| pangu | **none** | **LayerNorm** | learned absolute positions; qkv holds q then a shared k/v pair |
+
+Two further traps:
+
+* **Norm epsilon varies by model** — 1e-5 for llama2/chatglm3/codellama/grok1/
+  pangu, 1.5625e-07 for glm4, 1e-6 elsewhere. A single epsilon breaks llama2.
+* **Token ids can exceed a model's vocabulary** (codellama's vocab is 4002). The
+  embedding lookup masks those positions to a zero vector, so the record shows a
+  zero row rather than a lookup.
+
+## The `preturb` packs
+
+`preturb` is not a different checkpoint. The framework adds a constant to the
+tensor entering the first decoder node:
+
+```python
+eps = float(os.getenv("LMSV_FULLNET_PERTURB_EPS", "1e-5"))
+perturbed = tensor + torch.full_like(tensor, eps)
+```
+
+`c1`/`c11` are written before the offset, so they stay exact; everything from
+`c2` onward reflects `x + 1e-5`. Reproducing that gives 137/137 at 5.25e-06.
+
+## Layout
+
+    fullnet/<model>/<variant>/<stack>-<mode>.tar.zst
+      <model>/<variant>/<stack>-<mode>/<137 or 73 or 41 .pt files>
+      <model>/<variant>/<stack>-<mode>/verify.json
+
+## Files
+
+| file | role |
+|---|---|
+| `infer_arch.py` | read geometry out of `shared_weight.pth` |
+| `record_names.py` | derive the record filenames from the graph shape |
+| `emit137.py` | run the graph and write one pack's tensors |
+| `recover_tokens.py` | recover each model's token ids from its `c1` snapshot |
+| `msa_load.py` | read MSA-serialised `.pt` without msadapter installed |
+| `verify_all.py` | compare generated packs against the reference |
+| `build_all_packs.py` | generate and package every model/variant/mode |
+| `fetch_lfs.py` | pull LFS objects directly when `git lfs pull` stalls |
+
+## Usage
+
+```bash
+# one pack, checked against the reference
+python emit137.py --weights fullnet/qwen2/shared_weight.pth \
+    --tokens tokens_qwen2.json --ref <unpacked-reference> --out /tmp/out
+
+# every model
+python verify_all.py --cuda 0
+
+# the full deliverable
+python build_all_packs.py --out deliver --work /tmp/work --skip-existing
+```
+
+`emit137.py` needs no reference to build a pack — pass `--ref` only to have it
+report deviations. `--perturb 1e-5` produces the `preturb` variant, and
+`--variant-config <mutated_config.yaml>` applies a variant's normalisation, eps
+or layer overrides.
+
+## Margin
+
+The residual deviations (5e-06 on the deepest layers) are float32 accumulation
+order, not a structural difference: layer 0 matches to 2.4e-07 and the error
+grows with depth. Running in a different matmul order or dtype would shift the
+last digits without changing any mechanism above.
