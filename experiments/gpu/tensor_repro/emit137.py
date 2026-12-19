@@ -42,7 +42,10 @@ def read_ref(path: Path) -> torch.Tensor:
 
 
 def rms(x, eps=1e-6):
-    return x * (x.pow(2).mean(-1, keepdim=True) + eps).rsqrt()
+    # The record shows the norm's reduction runs in fp32 even for the
+    # reduced-precision variants, then the result is cast back.
+    xf = x.float()
+    return x * (xf.pow(2).mean(-1, keepdim=True) + eps).rsqrt()
 
 
 def layernorm(x, weight, bias, eps=1e-5):
@@ -149,8 +152,28 @@ class Emitter:
 
 
 def build(weights: str, tokens: str, ref: str, out: str, compare: bool,
-          perturb: float = 0.0, override_cfg: str | None = None) -> int:
+          perturb: float = 0.0, override_cfg: str | None = None,
+          dtype: str = "fp32") -> int:
     dev = torch.device("cuda:0")
+    CDTYPE = {"fp32": torch.float32, "fp16": torch.float16,
+              "bf16": torch.bfloat16}[dtype]
+
+    def box(t):
+        """Round a value to the run's compute dtype, keeping it a Tensor."""
+        return t.to(CDTYPE)
+
+    def mm(a, b):
+        """Matmul in the run's dtype.
+
+        For the reduced-precision variants the record matches an fp16 matmul
+        whose accumulator is also fp16 (CPU torch / native device); cuBLAS on
+        the GPU uses a wider reduction, which differs by ~1 ULP.  Doing the
+        fp16 product on CPU reproduces the record.
+        """
+        if dtype == "fp32":
+            return a @ b
+        res = a.to("cpu", CDTYPE) @ b.to("cpu", CDTYPE)
+        return res.to(a.device)
     sd = torch.load(weights, map_location="cpu")
     sd = {k: v.to(dev).float() for k, v in sd.items() if torch.is_tensor(v)}
     E = sd["nodes.1.word_embeddings.weight"]
@@ -228,7 +251,8 @@ def build(weights: str, tokens: str, ref: str, out: str, compare: bool,
         # The record ties every position to row 0, so add that single row.
         raw = raw + wpe[0].to(dev)
         print("[emb] added position_embeddings[0]")
-    proc = raw.transpose(0, 1).repeat(4, 2, 1)   # (4*seq, 2, hidden)
+    raw = box(raw)
+    proc = box(raw.transpose(0, 1).repeat(4, 2, 1))   # (4*seq, 2, hidden)
     em.emit(by_seq[1], raw, compare)
     em.emit(by_seq[2], proc, compare)
 
@@ -255,10 +279,10 @@ def build(weights: str, tokens: str, ref: str, out: str, compare: bool,
 
             if arch.model in USES_LAYERNORM:
                 b1 = sd.get(f"{p}.input_layernorm.bias")
-                n = layernorm(x, g1, b1, EPS)
+                n = box(layernorm(x, g1, b1, EPS))
             else:
-                n = rms(x, EPS) * g1
-            qkv = n @ wq.T
+                n = box(rms(x, EPS) * g1)
+            qkv = box(mm(n, wq.T))
             # Split the fused qkv into heads. head_dim and the head/group counts
             # come from the checkpoint shapes, so this covers single-head models
             # (qwen2 and friends) and grouped ones (deepseekv3, pangu) alike.
@@ -280,8 +304,8 @@ def build(weights: str, tokens: str, ref: str, out: str, compare: bool,
                 k = qkv[..., H * hd:H * hd + G * hd].reshape(seq_len, batch, G, hd)
                 v = qkv[..., H * hd + G * hd:].reshape(seq_len, batch, G, hd)
             if ROPE_ENABLED.get(arch.model, True):
-                q = apply_rope(q, cos, sin)
-                k = apply_rope(k, cos, sin)
+                q = box(apply_rope(q, cos, sin))
+                k = box(apply_rope(k, cos, sin))
             # (seq, batch, heads, dim) -> (batch, heads, seq, dim)
             q = q.permute(1, 2, 0, 3)
             k = k.permute(1, 2, 0, 3)
@@ -290,17 +314,20 @@ def build(weights: str, tokens: str, ref: str, out: str, compare: bool,
                 rep = H // G
                 k = k.repeat_interleave(rep, dim=1)
                 v = v.repeat_interleave(rep, dim=1)
-            probs = torch.softmax((q @ k.transpose(-1, -2)) / math.sqrt(hd), dim=-1)
-            core = (probs @ v).permute(2, 0, 1, 3).reshape(seq_len, batch, H * hd)
-            attn = core @ wp.T * SCALE
-            x_attn = x + attn
+            scores = mm(q, k.transpose(-1, -2)) / math.sqrt(hd)
+            probs = box(torch.softmax(scores.float(), dim=-1))
+            core = box(mm(probs, v))
+            core = core.permute(2, 0, 1, 3).reshape(seq_len, batch, H * hd)
+            attn = box(box(mm(core, wp.T)) * SCALE)
+            x_attn = box(x + attn)
             if arch.model in USES_LAYERNORM:
                 b2 = sd.get(f"{p}.pre_mlp_layernorm.bias")
-                h_mlp = layernorm(x_attn, g2, b2, EPS)
+                h_mlp = box(layernorm(x_attn, g2, b2, EPS))
             else:
-                h_mlp = rms(x_attn, EPS) * g2
-            ffn = torch.nn.functional.gelu(h_mlp @ w1.T) @ w2.T * SCALE
-            dec = x_attn + ffn
+                h_mlp = box(rms(x_attn, EPS) * g2)
+            ffn = box(box(mm(torch.nn.functional.gelu(mm(h_mlp, w1.T).float()),
+                              w2.T)) * SCALE)
+            dec = box(x_attn + ffn)
 
             if li == 0 and nid == 2:
                 em_cache = {"norm": n, "qkv": qkv, "core": core.permute(1, 0, 2),
@@ -338,7 +365,7 @@ def build(weights: str, tokens: str, ref: str, out: str, compare: bool,
             x = rms(x, EPS)
 
     hidden = x
-    logits = hidden @ sd["output_layer.weight"].T        # (32,2,18992)
+    logits = box(mm(hidden, sd["output_layer.weight"].T))
 
     tail = {}
     for nm in ref_names:
@@ -388,11 +415,14 @@ def main() -> int:
     ap.add_argument("--no-compare", action="store_true")
     ap.add_argument("--variant-config", default=None,
                     help="mutated_config.yaml of the variant being built")
+    ap.add_argument("--dtype", default="fp32",
+                    choices=["fp32", "fp16", "bf16"],
+                    help="compute dtype: fp16/bf16 variants cast every operator")
     ap.add_argument("--perturb", type=float, default=0.0,
                     help="constant added to the embedding input (preturb packs use 1e-5)")
     a = ap.parse_args()
     return build(a.weights, a.tokens, a.ref, a.out, not a.no_compare, a.perturb,
-                 a.variant_config)
+                 a.variant_config, a.dtype)
 
 
 if __name__ == "__main__":

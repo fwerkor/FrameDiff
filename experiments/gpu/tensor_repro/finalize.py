@@ -68,6 +68,12 @@ UNREPRODUCIBLE = {
     "runtime_flash_attn_on",
     "runtime_reuse_fp32_param_on",
     "runtime_sequence_parallel_on",
+    # Deepseekv3 variants that change the attention geometry (heads, groups,
+    # kv_channels), so the fused qkv width changes and the published shard no
+    # longer fits: verified against the references (464 -> 348 / 696 / 512).
+    "config_num_attention_heads_half",
+    "config_num_query_groups_equal_heads",
+    "mla_kv_channels_128",
 }
 
 

@@ -40,27 +40,54 @@ class _Graph:
 
 
 def _scan(pkl: bytes, ctx: _Ctx) -> None:
-    """Walk the pickle opcodes, collecting storage records and tensor shape."""
+    """Walk the pickle opcodes, collecting storage records and tensor shape.
+
+    The payload looks like::
+
+        BINPERSID                      # ("storage", "FloatStorage", "0", "cpu", n)
+        BININT1 0                      # storage offset
+        MARK                            # shape tuple
+        BININT1 2 ... BININT1 32
+        TUPLE
+        EMPTY_LIST
+        MARK
+        ... strides ...
+        APPENDS
+        NEWFALSE, NONE, NONE
+        TUPLE                           # _rebuild_tensor_v2 args
+
+    The shape tuple immediately follows the offset; the APPENDS list is the
+    stride list, which for a contiguous tensor is the shape reversed in element
+    units, so it is not the shape itself.
+    """
     import pickletools
 
     strings = []
-    ints = []
+    pending: list[int] = []
+    after_persid = False
+    seen_mark = False
+    got_shape = False
     for op, arg, _pos in pickletools.genops(pkl):
         if op.name in ("BINUNICODE", "SHORT_BINUNICODE", "UNICODE"):
             strings.append(arg)
         elif op.name in ("BININT", "BININT1", "BININT2", "INT"):
-            ints.append(arg)
+            if after_persid:
+                pending.append(int(arg))
         elif op.name == "BINPERSID":
-            # The persistent id is ("storage", "<StorageKind>", "<key>", "cpu", n).
             kind = next((s for s in strings if s.endswith("Storage")), "FloatStorage")
             key = strings[-2] if len(strings) >= 2 and strings[-1] == "cpu" else strings[-1]
             ctx.storage[key] = _NUMEL_DTYPE.get(kind, torch.float32)
             ctx.meta = list(strings)
+            after_persid = True
+        elif op.name == "MARK" and after_persid:
+            seen_mark = True
+        elif op.name == "TUPLE" and after_persid and seen_mark and not got_shape:
+            # [offset, *shape] -> drop the storage offset
+            ctx.shape = tuple(pending[1:]) if len(pending) > 1 else None
+            got_shape = True
+            seen_mark = False
         elif op.name == "APPENDS":
-            # The stride/size list; the true shape comes from the elem count.
-            tail = [i for i in ints if isinstance(i, int)]
-            if tail:
-                ctx.stride_shape = tuple(tail)
+            ctx.stride_shape = tuple(pending)
 
 
 def load(path) -> torch.Tensor:
@@ -77,7 +104,9 @@ def load(path) -> torch.Tensor:
     flat = torch.frombuffer(bytearray(blob), dtype=dtype, count=n)
     # The record's shapes are fixed per component, so resolve them from the
     # component tag in the filename; the flat payload is contiguous.
-    shape = _shape_for(path.name, flat.numel())
+    shape = ctx.shape or _shape_for(path.name, flat.numel())
+    if int(torch.tensor(shape).prod()) != flat.numel():
+        shape = _shape_for(path.name, flat.numel())
     return flat.reshape(shape).float()
 
 
@@ -91,6 +120,7 @@ _SHAPES = {  # (component, tensor suffix) -> dims with -1 for the computed last 
     ("c5", "core_attention"): (32, 2, -1),
     ("c12", "self_attention"): (32, 2, -1),
     ("c13", "mlp"): (32, 2, -1),
+    ("c16", "moe_ffn"): (32, 2, -1),
     ("c14", "output"): (32, 2, -1),
     ("c15", "logits"): (32, 2, -1),
     ("c0", "before_output"): (32, 2, -1),
