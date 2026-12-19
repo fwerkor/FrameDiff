@@ -117,6 +117,7 @@ _SHAPES = {  # (component, tensor suffix) -> dims with -1 for the computed last 
     ("c3", "linear_qkv"): (32, 2, -1),
     ("c7", "softmax"): (2, 1, 32, 32),
     ("c10", "attention_dropout"): (2, 1, 32, 32),
+    ("c10", "cross_attention"): (32, 2, -1),
     ("c5", "core_attention"): (32, 2, -1),
     ("c12", "self_attention"): (32, 2, -1),
     ("c13", "mlp"): (32, 2, -1),

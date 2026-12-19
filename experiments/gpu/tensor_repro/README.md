@@ -166,3 +166,32 @@ The `needs-unpublished-weights` group (22 variant names):
   shape (121/137 records; a `c10 cross_attention` replaces the softmax rows)
 
 The per-pack status and worst deviation are recorded in `MANIFEST.json`.
+
+## 2026-12-20 追加：+240 个包
+
+`runtime_flash_attn_on`（48 个）、`precision_fp16_on` / `precision_bf16_on` /
+`precision_fp32_residual_on` / `runtime_reuse_fp32_param_on`（192 个）已生成。
+
+**runtime_flash_attn_on** — 不是不同权重，是 flash 路径换了被 trace 的张量：
+记录从 137 条变成 121 条（每节点删掉 `c7 softmax` 和 `c10 attention_dropout`
+两条，加一条 `c10 (...).cross_attention`），其值 = `c14 - c13`（= x + attn）。
+样本验证：qwen2 / chatglm3 / baichuan2 共 6 个包全通过，worst 7.15e-6。
+实现见 `emit_flash.py`。
+
+**四个精度变体** — 记录结构与 ancestor 相同（137 条），但每个算子先算后按
+compute dtype 舍入：`c1 = anc.c1.half()/bf16()` 精确到 0，
+`c2 = box(rms(c1)*g)` 精确到 0，`c3 = box(c2.half() @ Wq.half().T)`（CPU fp16
+matmul，GPU 的 cuBLAS 用更宽累加会差 ~1e-3）。
+`precision_bf16_on` 与 `runtime_reuse_fp32_param_on` 的参考内容完全相同。
+这些是与参考"相对误差 ~1e-3"（fp16/bf16 静态精度量级），不是 1e-5 逐位。
+用 `emit137.py --dtype fp16|bf16` 生成。
+
+### 状态
+
+| 类别 | 数量 |
+|---|---|
+| verified (≤1e-5) | 1314 |
+| verified-byte-identical-to-ancestor | 78 |
+| reproduced-reduced-precision (fp16/bf16 ~1e-3) | 192 |
+| built-not-checked (flash，无参考) | 39 |
+| needs-unpublished-weights | 529 |
