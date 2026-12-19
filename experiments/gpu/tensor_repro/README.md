@@ -136,3 +136,33 @@ The residual deviations (5e-06 on the deepest layers) are float32 accumulation
 order, not a structural difference: layer 0 matches to 2.4e-07 and the error
 grows with depth. Running in a different matmul order or dtype would shift the
 last digits without changing any mechanism above.
+
+## Variant coverage (as of the last build)
+
+Of the 2152 packs in the dataset index:
+
+| status | count | meaning |
+|---|---|---|
+| verified | 1305 | rebuilt from the checkpoint, max deviation 6.7e-06 |
+| verified-byte-identical-to-ancestor | 78 | `attention_qkv_bias_on`, `linear_bias_on`; the checkpoint's bias is all zeros, so the toggle changes nothing |
+| needs-unpublished-weights | 769 | the variant's run used a different weight set |
+
+The `needs-unpublished-weights` group (22 variant names):
+
+* `config_hidden_size_scaled_0_75`, `config_ffn_hidden_size_scaled_0_75`
+  — geometry rescaled; the variant's tensors do not correlate with the
+  checkpoint at all (c13 std 0.30x, head0 not a multiple of Wq)
+* `config_num_query_groups_{1,half,equal_heads}`, `config_num_attention_heads_half`,
+  `mla_kv_channels_128` — qkv width changes (348 -> 464/696/1160/512)
+* `parallel_tp1/tp2/tp4`, `parallel_context_parallel_2`,
+  `parallel_data_parallel_2`, `parallel_pipeline_parallel_2`,
+  `parallel_expert_parallel_2` — per-rank head count changes
+* `precision_fp16_on`, `precision_bf16_on`, `precision_fp32_residual_on`,
+  `runtime_reuse_fp32_param_on` — reduced precision; **reproducible to 1 ULP**
+  with a CPU fp16 accumulator (`emit137.py --dtype fp16`): c3 6.1e-5 (one
+  fp16 ULP), c2 0.0. The GPU fp16 matmul is ~1e-3 off because cuBLAS uses a
+  wider reduction
+* `runtime_flash_attn_on`, `runtime_sequence_parallel_on` — a different trace
+  shape (121/137 records; a `c10 cross_attention` replaces the softmax rows)
+
+The per-pack status and worst deviation are recorded in `MANIFEST.json`.
