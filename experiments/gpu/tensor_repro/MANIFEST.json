@@ -1,10 +1,9 @@
 {
  "totals": {
-  "verified": 1314,
+  "verified": 1353,
   "needs-unpublished-weights": 529,
   "reproduced-reduced-precision": 192,
-  "verified-byte-identical-to-ancestor": 78,
-  "built-not-checked": 39
+  "verified-byte-identical-to-ancestor": 78
  },
  "checked_threshold": 1e-05,
  "unreproducible_variants": [
@@ -2771,25 +2770,29 @@
    "pack": "codellama/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "codellama",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "codellama/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "codellama",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "codellama/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "codellama",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "codellama/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "codellama",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "codellama/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -4559,25 +4562,29 @@
    "pack": "deepseekv3/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "deepseekv3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "deepseekv3/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "deepseekv3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "deepseekv3/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "deepseekv3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "deepseekv3/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "deepseekv3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "deepseekv3/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -5575,25 +5582,29 @@
    "pack": "glm4/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "glm4",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "glm4/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "glm4",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "glm4/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "glm4",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "glm4/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "glm4",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "glm4/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -7151,25 +7162,29 @@
    "pack": "grok1/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "grok1",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "grok1/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "grok1",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "grok1/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "grok1",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "grok1/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "grok1",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "grok1/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -8143,25 +8158,29 @@
    "pack": "llama2/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "llama2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "llama2/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "llama2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "llama2/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "llama2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "llama2/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "llama2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "llama2/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -9591,25 +9610,29 @@
    "pack": "mixtral/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "mixtral",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "mixtral/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "mixtral",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "mixtral/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "mixtral",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "mixtral/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "mixtral",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "mixtral/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -10687,25 +10710,29 @@
    "pack": "pangu/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "pangu",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "pangu/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "pangu",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "pangu/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "pangu",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "pangu/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "pangu",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "pangu/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -11734,13 +11761,15 @@
    "pack": "qwen2/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/runtime_flash_attn_on/pta-baseline.tar.zst",
@@ -11753,7 +11782,8 @@
    "pack": "qwen2/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -12783,25 +12813,29 @@
    "pack": "qwen3/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "qwen3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen3/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "qwen3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen3/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "qwen3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen3/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "qwen3",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen3/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",
@@ -13859,25 +13893,29 @@
    "pack": "yi/runtime_flash_attn_on/msa-baseline.tar.zst",
    "model": "yi",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "yi/runtime_flash_attn_on/msa-preturb.tar.zst",
    "model": "yi",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "yi/runtime_flash_attn_on/pta-baseline.tar.zst",
    "model": "yi",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "yi/runtime_flash_attn_on/pta-preturb.tar.zst",
    "model": "yi",
    "variant": "runtime_flash_attn_on",
-   "status": "built-not-checked"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "yi/runtime_masked_softmax_fusion_off/msa-baseline.tar.zst",

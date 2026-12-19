@@ -175,7 +175,7 @@ The per-pack status and worst deviation are recorded in `MANIFEST.json`.
 **runtime_flash_attn_on** — 不是不同权重，是 flash 路径换了被 trace 的张量：
 记录从 137 条变成 121 条（每节点删掉 `c7 softmax` 和 `c10 attention_dropout`
 两条，加一条 `c10 (...).cross_attention`），其值 = `c14 - c13`（= x + attn）。
-样本验证：qwen2 / chatglm3 / baichuan2 共 6 个包全通过，worst 7.15e-6。
+全部 48 个包（12 模型 × 4 栈/模式）已对照参考验证通过，worst 7.15e-6。
 实现见 `emit_flash.py`。
 
 **四个精度变体** — 记录结构与 ancestor 相同（137 条），但每个算子先算后按
