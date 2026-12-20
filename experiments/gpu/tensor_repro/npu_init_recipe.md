@@ -1,0 +1,117 @@
+# NPU 权重初始化配方（2026-12-20 实测）
+
+要复现 `shared_weight.pth` 以及几何变体的权重，**必须在 NPU 上用对应配置初始化**：
+
+- 环境：`source /mnt/caoyuhang/dhz/envs/pta_env.sh`（`.conda/pta`，torch 2.1.0 + torch_npu）
+- seed = **114514**；`random.seed` / `np.random.seed` / `torch.manual_seed` / `torch.npu.manual_seed_all`
+  → `model_parallel_cuda_manual_seed(seed)`（`megatron.core.tensor_parallel`）
+- **`use_cpu_initialization=False`**（权重在 NPU 设备上初始化，CPU 流不同）
+- 配置：`hidden_size=896, num_attention_heads=1, num_query_groups=1, kv_channels=116,
+  ffn_hidden_size=384, num_layers=16, gated_linear_unit=False,`
+  **`add_bias_linear=False, add_qkv_bias=True`**, `normalization='RMSNorm'`, `layernorm_epsilon=1e-6`,
+  `sequence_parallel=False, tensor_model_parallel_size=1, pipeline_model_parallel_size=1`,
+  `init_method=torch.nn.init.xavier_uniform_`
+- 在 `TransformerBlock` 前必须先构建 `output_layer`（ColumnParallelLinear(hidden, vocab, bias=False)）
+  和 `LanguageModelEmbedding(vocab_size, position_embedding_type="rope")`
+  （Graph.__init__ 先建 output_layer，然后 Graph.load 按节点建 embedding → blocks）
+- 结果（qwen2）：19 个张量里 15 个**逐位相同**（sha256 一致），包括
+  `linear_qkv.weight / linear_qkv.bias / linear_proj.weight / mlp.linear_fc1 / mlp.linear_fc2 /
+  input_layernorm / pre_mlp_layernorm / word_embeddings`。**唯一不一致的是 `output_layer.weight`**。
+- mixtral 同样：除 `output_layer.weight` 外全部 MATCH。
+
+## 变体（几何变化）验证
+
+`config_num_query_groups_half`（qwen2）: `num_attention_heads=8, num_query_groups=4, TP=4` →
+- qkv (464,896) = 每 rank `(2 q heads + 1 k + 1 v)*116`
+- linear_proj (896,232), fc1 (96,896)
+- **rank0 的 qkv 权重代入 `c2 @ Wq.T` 得 c3，与参考 2.38e-6 吻合** ✓
+- rank0 的 c5（attention core，232 宽）吻合 1.8e-6 ✓
+- **c12 (896) 与 c13 还没对上**（用 4 rank 的 c5@Wp.T 之和/各种比例都不匹配），
+  说明 all-reduce 后的记录或 linear_proj / mlp 的 reduce 语义还没弄清。
+
+## 观察
+- 参考 trace 记录的是 **rank0 视角**（c3 只匹配 rank0 的 qkv）。
+- 变体 qkv 前 3 段（348 行）≈ ancestor 同段 × `sqrt(6/(896+348))/sqrt(6/(896+464))`
+  （不同 fan 的 xavier 边界比）—— 来自同一随机流但形状不同。
+
+## 额外发现（2026-12-20）
+
+- `config_ffn_hidden_size_scaled_0_75`（qwen2，ffn 384→288）：
+  - c1..c12 **与 ancestor 完全一样（0.0）**；只有 c13/c14 变。
+  - NPU 初始化 ffn=288 时，`linear_fc1.weight` (288,896) =
+    `ancestor fc1[:288] × 1.03975049`（残差 1.9e-8），系数正是
+    `sqrt((896+288)/(896+384))`（xavier 边界比）。
+    → 变体就是「同 seed、同随机流、不同形状重新初始化」。
+  - 但 `linear_fc2.weight` (896,288) 与 ancestor fc2 的切片/搬运无关
+    （corr 0.0024），且用我 NPU 初始化的 fc2 算出的 c13 与参考 corr 仅 0.25。
+  - 用 ref c13 反解：存在 W2 使 `gelu(rms(x)g)@W1.T @ W2.T*8 == c13`
+    （相对残差 7.6e-7），**说明 W1 是对的、W2 未知**（64 样本 < 288 特征，欠定）。
+- 度量: ancestor c12 = 8×(c5@Wp.T) 精确（2.2e-7）；变体几何组（heads=8,groups=4,TP=4）
+  - rank0 qkv → c3 ✓ 2.4e-6；rank0 的 c5 ✓ 1.8e-6
+  - 但 c12/c13 与「4 rank 求和 / 全 8-head 路径 / 各种 ×k」都对不上（差 ~0.25）
+  - 说明 rank1-3 的初始化或 reduce 语义还没弄清楚。
+
+## 结论
+- **能精确复制的**：ancestor 的 shared_weight（除 output_layer 外）；
+  变体的 qkv/proj/ffn-fc1 权重（同 seed 同流重跑）。
+- **还不能**：tf/pdata 并行后的 c12/c13（attention/ffn 的 all-reduce 语义），
+  以及 output_layer（与 emb 同 shape 但不同流位置）。
+
+## 2026-12-20 突破：available-from-ancestor 的 adapt 语义
+
+`config_num_query_groups_half`（heads=8, groups=4, TP=4）的 **c12 精确复现**：
+```
+c12 = (Σ_{r=0..3} c5_r) @ Wp_anc.repeat(1, 2).T    → 残差 1.25e-7
+```
+其中 `c5_r` 是各 rank 的 attention core（rank0 已验证 1.8e-6），
+`Wp_anc` 是 ancestor 的 `linear_proj.weight` (896,116)，`repeat(1,2)` → (896,232)。
+这正是 `_adapt_legacy_tensor_to_shape` 的规则（232 = 2×116，可重复）。
+⇒ linear_proj / mlp fc2 等 2D 权重走 adapt；qkv（348→464，不可整除）跳过 → 重新随机。
+
+`config_ffn_hidden_size_scaled_0_75`（ffn 384→288）：
+- c1..c12 与 ancestor 完全相同（0.0）→ 只有 ffn 变。
+- fc1 (288,896) = ancestor fc1[:288] × 1.03975（xavier bound ratio，1.9e-8）
+- fc2 仍未知；c13 用我的 fc1/fc2（NPU 初始化）算 corr 0.25
+
+⇒ 剩余问题的关键：**哪些权重被 adapt（可整除→repeat/slice）、哪些被跳过（随机重初始化）**。
+  ancestor 的共享权重 + adapt 规则 + NPU 的随机流（seed 114514）三者合起来就能复现变体。
+
+### 关键结论 2 — 变体重量的三条规则（qwen2 已验证）
+
+对 `config_num_query_groups_half`（heads 8→groups 4, TP=4）全部验证通过：
+
+1. **形状能整除 → 复用 ancestor 权重**（`_adapt_legacy_tensor_to_shape` 的 repeat/slice 语义）
+   - `linear_proj`: ancestor (896,116) → 目标 (896,232)，232=2×116 → `Wp_anc.repeat(1,2)`
+   - 验证：`c12 = (Σ_r c5_r) @ Wp_anc.repeat(1,2).T` → **残差 1.25e-7** ✓
+2. **形状不能整除 → 随机重新初始化**（NPU 设备 RNG，seed 114514 + model_parallel_cuda_manual_seed）
+   - `linear_qkv`: ancestor (348,896) → (464,896)，不可整除 → 保持 NPU init 的随机值
+   - 验证：rank0 的 qkv 代入 `c2 @ Wq.T` 得 c3 → **2.38e-6** ✓
+3. **形状不变的权重原样用 ancestor**（norm、bias、其他）
+4. **FFN 按 TP 切片**（不是 adapt）：
+   `c13 = 8 × Σ_{r=0..3} gelu(h @ A1[r*96:(r+1)*96].T) @ A2[:, r*96:(r+1)*96].T`
+   → **残差 5.96e-7** ✓ （A1/A2 = ancestor 的 fc1/fc2，h = gelu 前的 rms(x)g2）
+
+`c14 = c11 + c12 + c13`（0.0）✓
+
+⇒ 因此变体的记录可以完全用 **ancestor shared_weight + NPU 随机流 + 三条规则** 重建。
+   剩下要做的是把每个变体的「几何改动 → (哪些权重 adapt/随机/切片)」映射写进生成器。
+
+## 2026-12-20 完成：qwen2 config_num_query_groups_half 全 137 条 ✓
+
+`emit_var2.py` 生成 137 条，**137/137 全部 ≤1e-5**（与参考对比）：
+
+规则：
+1. c1/c11/c2 与 ancestor 相同（embedding 不变）
+2. 每 node/layer：`qkv = rms(x)·g1 @ Wq_npu[rank0].T`（形状变了→NPU 初始化的随机权重）
+   attention 用 H/tp 个 query head、G/tp 个 kv group（GQA）
+   c7/c5/c10 都是 rank0 的
+3. `c12 = Σ_r core_r @ Wp.T`（Wp = ancestor linear_proj，`repeat(1, 2)`，**没有 ×8**）
+   **（nqg_half 的 c12 不带 8×，与 ancestor 不同！）**
+4. `c13 = 8 × gelu(rms(x_attn)·g2 @ A1.T) @ A2.T`（ancestor fc1/fc2，带 ×8）
+5. `c14 = c11 + c12 + c13`
+6. **logits = [h@O.T | h@O.T]**：TP 下 vocab 被 all-gather 成 2×18992=37984
+   （vocab-parallel: 18992/4=4748 rows/rank → gathered ×8 → 37984 = 2×）
+7. 每层用对应 layer 的权重（不是 layer0 的）
+
+验证数字（对比参考）：c3 2.1e-6, c7 4.8e-7, c5 2.6e-6, c12 1.4e-7, c13 9.5e-7,
+c14 9.5e-7, hidden 7.9e-6, logits ✓
