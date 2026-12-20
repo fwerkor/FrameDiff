@@ -115,3 +115,36 @@ c12 = (Σ_{r=0..3} c5_r) @ Wp_anc.repeat(1, 2).T    → 残差 1.25e-7
 
 验证数字（对比参考）：c3 2.1e-6, c7 4.8e-7, c5 2.6e-6, c12 1.4e-7, c13 9.5e-7,
 c14 9.5e-7, hidden 7.9e-6, logits ✓
+
+## 2026-12-20 (2) 规则统一
+
+**TP 是自动选的**：heads=8（YAML），TP = 能整除 head 数和 group 数的最大值（≤8）：
+- ancestor: groups=8 → TP=8 → per-rank qkv = (1+1+1)*116 = 348 ✓
+- num_query_groups_half: groups=4 → TP=4 → (2+1+1)*116=464 ✓
+- num_query_groups_1: groups=1 → TP=1 → (8+1+1)*116=1160 ✓
+- parallel_tp1/2/4: 显式 1/2/4 → (8+8+8)*116=2784 / 1392 / 696 ✓
+- parallel_dp2 / pp2: TP 回到自动(=8) → 2784（它们把其它并行度设成 1/2）✓
+- parallel_cp2: TP=1 → 2784, c5=928=8*116 ✓
+- 形状能整除 `_adapt_legacy_tensor_to_shape` 就 repeat/slice（如 proj 116→232 = ×2），
+  不能整除就保留 NPU 重随机的值（qkv 348→464）。
+- **但 2784 = 8×348 的 tp1 变体 qkv 并不是 repeat**（实测 repeat 差 6.04）→ 也是重随机。
+  ⇒ 规则按「实测+形状」而不是纯整除推断。
+
+**NPU 随机流**：`torch.rand(N, device='npu')`（seed 114514）就是 `xavier_uniform_` 的量纲，
+可 dump 成 4e8 的大流（/tmp/npu_stream_114514.pt）—— 但张量不是连续切片（跳号），
+所以仍要在 NPU 上按正确 shape 序列初始化。
+
+**省流通道**：把 emit_var2.py 拷到 npu910b，在那边直接读 /tmp 里的权重生成 .pt 记录，
+只把小 .pt 传回来（不用传 800MB×TP 的权重）。
+
+## 2026-12-20 (3) parallel_* 变体的观察（未闭环）
+
+- TP 推导：显式 TARGET_TENSOR_PARALLEL_SIZE 优先；否则 TP = heads/groups。
+  - tp1/tp2/tp4 显式 1/2/4；dp2/pp2/cp2 把 TP 设 1 → 都是 2784 宽 qkv
+  - nqg1 (groups=1) → TP=1 → 1160；nqg_half (groups=4) → TP=4 → 464
+- **parallel_tp1 的 attention_score proxy (c4) == 无 RoPE 的 q@k^T/√116（4.8e-7）**
+  - 即该变体的 RoPE 关了？（head_dim=116 与 rope 百分比的组合可能让它退化为 0）
+- 但 record 的 c7 (softmax) ≠ softmax(proxy 的 score)（差 0.08）
+  也不等于带 RoPE 的 softmax（各种 rot 方式都试过）→ 仍待解
+- nqg1 / tp1 有 2 条额外 proxy 记录（c4_matmul_attention_score_operator / c7 proxy）+ n=139/123
+  的 record 数量变化（CP2 只有 123 条）
