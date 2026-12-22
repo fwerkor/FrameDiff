@@ -266,3 +266,13 @@ qwen2 剩余 5 变体：
 - `npu_batch_init.py` 的 spec 必须显式给 `layers`/`nodes`，否则默认 16 个 node，
   codellama 这种只有 4 个 node 的模型会错位。
 - chatglm3/codellama 的 ancestor 也可用同样的 seed 114514 初始化（0.0 误差）。
+
+## 2026-12-23 (2) chatglm3 parallel_tp1 完成
+
+chatglm3 parallel_tp1: **139/139 ✓**（baseline 6.44e-6, preturb 6.20e-6）。
+规则与 qwen2 tp1 相同（TP=1，vocab 65024 的 NPU emb + o2 logits，
+c12 = Σ_ranks core@Wp，c13 = Σ_ranks gelu@fc1@fc2，rope_pct=0.5）。
+
+注意：unist2 的 remote_transfer 在 48MB 以上会卡死，要 `split -b 12000000`
+拆片传，或把 tar.gz 拆成 <12MB 的分片。用 `--chunk_size 4000000` 传 12MB
+分片可以成功。
