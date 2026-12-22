@@ -238,3 +238,31 @@ qwen2 剩余 5 变体：
   node2 的 c12 反解的 M 与 anc/npu 的 proj 都无关 → 未解
 - config_hidden_size_scaled_0_75 / parallel_context_parallel_2 /
   parallel_pipeline_parallel_2 / runtime_sequence_parallel_on：未解
+
+## 2026-12-23 chatglm3 / codellama nqg_half 完成
+
+| 模型 | 变体 | 记录数 | 结果 |
+|---|---|---|---|
+| chatglm3 | config_num_query_groups_half | 137 | **137/137 ✓** (9.57e-6) |
+| codellama | config_num_query_groups_half | 41 | **41/41 ✓** (7.03e-6) |
+
+### 新规则
+- **partial RoPE**（chatglm3: rotary_percent 0.5）：只旋转前 int(kv*pct) 维，
+  剩下的原样拼回。emit_var3 的 `rope_pct=0.5`。
+- **每模型 c12/c13 缩放系数不同**：
+  - qwen2 nqg_half: c12 ×1（sum4 @ anc.repeat2），c13 ×8
+  - chatglm3 nqg_half: c12 ×1，c13 ×8
+  - codellama nqg_half: c12 **×2**，c13 **×16**
+  - 用 lstsq 反解比例即可确定（`(ref*p).sum()/(p*p).sum()`）
+- **codellama 是 flat 16 层 block**：checkpoint 的 nodes.2.layers.0..3 只是
+  一个大 block 的 4 个切片；graph 节点 k、层 l ↔ NPU nodes.2.layers[(k-1)*lpn+l]。
+  emit_var3 的 `flat_block=True, layers_per_node=4`。
+- **ancestor 的 output_layer/embedding 必须用记录里的**（NPU init 的那份与
+  shared_weight 差 6.9e-2）。用 `*_anc_recorded.pth` 覆盖后 logits 才对。
+- vocab 分片：chatglm3 16256=65024/4，codellama 8004=32016/4（record 的
+  logits 是 [h@O_anc.T] 重复 vocab/len 次）。
+
+### NPU init 注意
+- `npu_batch_init.py` 的 spec 必须显式给 `layers`/`nodes`，否则默认 16 个 node，
+  codellama 这种只有 4 个 node 的模型会错位。
+- chatglm3/codellama 的 ancestor 也可用同样的 seed 114514 初始化（0.0 误差）。
