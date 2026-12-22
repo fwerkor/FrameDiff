@@ -208,3 +208,22 @@ token id 用 npu init 的 151936 emb 反查最近行得到。
 - block1..7 与 O_anc 无关（corr 0.006），且各自不同
 - 用 lstsq 反解 block1 的 H2 (64x896) 与 H 不相关 → 每 block 用不同的 hidden
 - **结论未定**：可能 8 个 block 是 8 个「rank」（但 tp1 只有 1 个 rank）或某种 shard 拼接
+
+## 2026-12-22 (3) qwen2 5 变体验证通过 + ffn2304 部分
+
+已通过（每包 137/139 条全 ≤1e-5）：
+- parallel_tp1 (139) 7.15e-6；parallel_tp2 (137) 6.44e-6；parallel_tp4 (137) 7.15e-6
+- parallel_data_parallel_2 = parallel_tp1 逐位相同（139/139）
+- config_num_query_groups_1 (139) 7.27e-6
+
+`config_ffn_hidden_size_scaled_0_75`（YAML ffn=2304 → TP=8 → 288/rank）：
+- node1 的 19 条全通过（c1..c14）
+- 规则：c12 = 8 × c5@Wp_anc（不是 8 rank 求和！）→ 2.2e-7 ✓
+- c13 = Σ_8ranks gelu(h@fc1_rᵀ)@fc2_rᵀ → 1.79e-7 ✓
+- **node2 的 c12 对不上**（用 anc 的 Wp 也不对，lstsq 反解的 M 与 anc proj 不符）
+  → node2 的 proj 可能是「重新初始化」而非 anc
+- c12 的 8× 与 parallel_* 的 1× 不同 → ffn scaled 走 nqg 的路径（anc 权重 ×8）
+
+logits：ffn scaled 变体的 vocab 是 18992（不是 151936），用 anc O。
+
+剩余 qwen2 未解：ffn2304 node2+、hidden 672、cp2、pp2、sequence_parallel
