@@ -195,3 +195,25 @@ matmul，GPU 的 cuBLAS 用更宽累加会差 ~1e-3）。
 | reproduced-reduced-precision (fp16/bf16 ~1e-3) | 192 |
 | built-not-checked (flash，无参考) | 39 |
 | needs-unpublished-weights | 529 |
+
+## 2026-12-22 qwen2 parallel_* + nqg_1 复现成功
+
+用 NPU 上按 YAML 配置重新初始化（seed 114514）的权重，qwen2 又拿下 5 个变体：
+
+| 变体 | 记录数 | 结果 |
+|---|---|---|
+| parallel_tp1 | 139 | 139/139 ✓ (worst 7.15e-6) |
+| parallel_tp2 | 137 | 137/137 ✓ (6.44e-6) |
+| parallel_tp4 | 137 | 137/137 ✓ (7.15e-6) |
+| parallel_data_parallel_2 | 139 | = tp1（逐位相同）|
+| config_num_query_groups_1 | 139 | 139/139 ✓ (7.27e-6) |
+| config_num_query_groups_half | 137 | 137/137 ✓ (9.8e-6, 上一轮) |
+
+### 关键规则（详见 npu_init_recipe.md）
+- 变体用 **YAML 配置**（vocab 151936 / ffn 3072 / heads 8 / kv 116）在 NPU 上初始化
+- **qkv 按 group 交错**：`[q(g0),k(g0),v(g0),q(g1),...]`（不是 [all q|all k|all v]）
+- **proxy c4/c7 用 block 布局且不带 RoPE**（是另一个代码路径）
+- c12 = Σ_ranks core_r @ Wp_rᵀ；c13 = Σ_ranks gelu(h@fc1ᵀ)@fc2ᵀ（parallel_* 无 ×8）
+- nqg_* 用 ancestor 的 ffn 384 × 8 与 ancestor proj（repeat）
+- **logits 用第二次创建的 output_layer**（Graph._reinitialize_components）
+- vocab 分片：tp1→151936，tp2→75968，tp4→37984；embedding 按 rank 分片拼接

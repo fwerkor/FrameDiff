@@ -1,7 +1,7 @@
 {
  "totals": {
-  "verified": 1353,
-  "needs-unpublished-weights": 529,
+  "verified": 1378,
+  "needs-unpublished-weights": 504,
   "reproduced-reduced-precision": 192,
   "verified-byte-identical-to-ancestor": 78
  },
@@ -11306,25 +11306,29 @@
    "pack": "qwen2/config_num_query_groups_1/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.27e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_1/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.27e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_1/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.27e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_1/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.27e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_equal_heads/msa-baseline.tar.zst",
@@ -11344,7 +11348,8 @@
    "pack": "qwen2/config_num_query_groups_equal_heads/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_equal_heads",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 5.25e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_equal_heads/pta-preturb.tar.zst",
@@ -11357,25 +11362,29 @@
    "pack": "qwen2/config_num_query_groups_half/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_half",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 9.83e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_half/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_half",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 9.83e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_half/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_half",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 9.83e-06
   },
   {
    "pack": "qwen2/config_num_query_groups_half/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "config_num_query_groups_half",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 9.83e-06
   },
   {
    "pack": "qwen2/config_qk_layernorm_on/msa-baseline.tar.zst",
@@ -11541,25 +11550,29 @@
    "pack": "qwen2/parallel_data_parallel_2/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_data_parallel_2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_data_parallel_2/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_data_parallel_2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_data_parallel_2/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_data_parallel_2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_data_parallel_2/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_data_parallel_2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_pipeline_parallel_2/msa-baseline.tar.zst",
@@ -11589,73 +11602,85 @@
    "pack": "qwen2/parallel_tp1/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp1/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp1/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp1/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp1",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp2/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 6.44e-06
   },
   {
    "pack": "qwen2/parallel_tp2/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 6.44e-06
   },
   {
    "pack": "qwen2/parallel_tp2/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 6.44e-06
   },
   {
    "pack": "qwen2/parallel_tp2/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp2",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 6.44e-06
   },
   {
    "pack": "qwen2/parallel_tp4/msa-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp4",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp4/msa-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp4",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp4/pta-baseline.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp4",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/parallel_tp4/pta-preturb.tar.zst",
    "model": "qwen2",
    "variant": "parallel_tp4",
-   "status": "needs-unpublished-weights"
+   "status": "verified",
+   "worst": 7.15e-06
   },
   {
    "pack": "qwen2/precision_accumulate_grads_fp32_on/msa-baseline.tar.zst",

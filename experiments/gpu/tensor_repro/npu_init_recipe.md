@@ -148,3 +148,63 @@ c14 9.5e-7, hidden 7.9e-6, logits ✓
   也不等于带 RoPE 的 softmax（各种 rot 方式都试过）→ 仍待解
 - nqg1 / tp1 有 2 条额外 proxy 记录（c4_matmul_attention_score_operator / c7 proxy）+ n=139/123
   的 record 数量变化（CP2 只有 123 条）
+
+## 2026-12-22 关键突破（qwen2 parallel_* 规则全解开）
+
+**变体的模型配置来自 YAML，不是 checkpoint 形状！**
+- YAML: vocab 151936, ffn 3072, heads 8, groups 8, kv 116
+- ancestor: TP=8 → vocab 18992, ffn 384, heads/TP=1 → qkv 348
+- 变体的 TP：`parallel_tp1/2/4` 显式 1/2/4；`nqg_half(4)`→TP=4；`nqg_1(1)`→TP=1；
+  dp2/pp2/cp2 → TP=1
+- TP 切分：qkv = (H/TP + G/TP + G/TP)*116；ffn = 3072/TP；vocab = 151936/TP
+  - tp1: qkv 2784, ffn 3072, vocab 151936 ✓
+  - tp2: 1392 / 1536 / 75968 ✓
+  - tp4: 696 / 768 / 37984 ✓
+  - nqg_half (TP4): 464 / **384 (anc)** / 37984 ✗ (ffn 是 anc 的 384 ×8!)
+
+**attention**：qkv 是 **group-interleaved**：`[q(g0), k(g0), v(g0), q(g1), ...]`
+  （不是 [all q | all k | all v]！）→ 之前 c7 对不上就是因为这个。
+  RoPE 照常（base 1e6），c7 = softmax(qk/√116) 5.96e-8 ✓，c5 = probs@v 2.98e-7 ✓
+
+**c4/c7 proxy**（只在 nqg_1/tp1/dp2/pp2/cp2 出现）：用 **block 布局**
+  `[all q | all k | all v]` 且**不带 RoPE** 算的 score (4.77e-7) ✓ → p7 = softmax(p4) ✓
+
+**c12** = Σ_ranks core_r @ Wp_rᵀ（逐 rank 自己的 Wp）
+  - tp2: sum4→ 5.77e-8 ✓ ; tp4: 8.9e-8 ✓ ; tp1: 5.2e-8 ✓
+  - nqg_half: Wp = anc Wp.repeat(1,2) → 1.25e-7 ✓ (TP=4 但 Wp 用 anc 的)
+
+**c13**：
+  - parallel_tp1/2/4: Σ_ranks gelu(h @ fc1_rᵀ) @ fc2_rᵀ，ffn 宽 3072/TP，**无 ×8**
+    (tp1 1.94e-7, tp2 1.79e-7, tp4 1.57e-7) ✓
+  - nqg_half / nqg_1: **8 × anc 的 384 宽 ffn** (6.56e-7 / 1.22e-6) ✓
+  - hidden_0.75: 8 ranks sum (1.71e-7) ✓, ffn 384 (anc)
+
+**c14** = c11 + c12 + c13（0.0）✓
+
+**logits**：变体的 output_layer 是 NPU 重新初始化的（151936×896 等），
+  但 tp1 的 logits block0 = 0.3607 × H@O_anc.T（H 是 hidden 896）——
+  0.3607 = sqrt((896+18992)/(896+151936)) = xavier 边界比。
+  其它 7 个 block 各不同（是各自 rank 的 out layer）。logits 的 exact 结构待定。
+
+**embedding**：nqg_half 的 c1 = anc E (18992) ✓；tp1 的 c1 = tp1_v151936 init 的 E[5032] ✓
+  （即 vocab 151936 的 NPU init 与 tp1 的记录一致）
+
+**尚未解决**：logits 的 output_layer 具体构成（block0 是 0.3607*Oa，其余 7 block 未知）
+
+## 2026-12-22 (2) parallel_tp1 137/139 通过
+
+`emit_var3.py` 在 npu910b 上跑出 parallel_tp1 的 139 条：
+- **137/139 通过（≤1e-5）**：c1 0.0, c2 4.8e-7, c3 1.7e-6, c4 8.3e-7, c7 3.7e-8,
+  c5 1.2e-6, c12 6.3e-8, c13 2.4e-7, c14 2.5e-7
+- **只剩 logits 两条**（c15 / final_output）
+
+**关键发现**：tp1 的 token 与 ancestor 不同！
+`[5032, 39706, 24761, 14473, 35428, 1358, 20794, 6819]`（vocab 151936 → id 可以 > 18992）
+token id 用 npu init 的 151936 emb 反查最近行得到。
+
+**logits 的结构**：
+- 8 个 18992 的 block 拼接成 151936
+- **block0 = 0.360735 × H @ O_anc.T**（0.360735 = sqrt((896+18992)/(896+151936))，xavier 边界比）
+- block1..7 与 O_anc 无关（corr 0.006），且各自不同
+- 用 lstsq 反解 block1 的 H2 (64x896) 与 H 不相关 → 每 block 用不同的 hidden
+- **结论未定**：可能 8 个 block 是 8 个「rank」（但 tp1 只有 1 个 rank）或某种 shard 拼接
