@@ -227,3 +227,14 @@ token id 用 npu init 的 151936 emb 反查最近行得到。
 logits：ffn scaled 变体的 vocab 是 18992（不是 151936），用 anc O。
 
 剩余 qwen2 未解：ffn2304 node2+、hidden 672、cp2、pp2、sequence_parallel
+
+## 2026-12-22 (4) 当前状态
+
+verified 1378（+20 本轮：parallel_tp1/tp2/tp4/dp2 16 个 + config_num_query_groups_1 4 个）
+needs 504（134 个 (model,variant) 组）
+
+qwen2 剩余 5 变体：
+- config_ffn_hidden_size_scaled_0_75：node1 全过（c12=8*c5@Wp_anc ✓ c13=sum8 ffn ✓）
+  node2 的 c12 反解的 M 与 anc/npu 的 proj 都无关 → 未解
+- config_hidden_size_scaled_0_75 / parallel_context_parallel_2 /
+  parallel_pipeline_parallel_2 / runtime_sequence_parallel_on：未解
