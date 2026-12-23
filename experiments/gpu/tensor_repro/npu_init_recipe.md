@@ -299,3 +299,20 @@ c12 = Σ_ranks core@Wp，c13 = Σ_ranks gelu@fc1@fc2，rope_pct=0.5）。
   node1 的 15 条全过（c12=8*c5@Wp_anc, c13=8*anc-ffn 均对），
   node2 的 c12 对不上（lstsq 反解 M 与 anc/npu 的 proj 都无关）→ 与 qwen2 ffn2304 同样卡点。
 - qwen2 ffn2304 node2 同样卡住。
+
+## 2026-12-23 (4) 更多 equal_heads 变体 + baichuan2 卡点
+
+config_num_query_groups_equal_heads 逐位等于 ancestor（0.0）：
+- llama2 / qwen3 / yi / glm4 / baichuan2 / codellama / mixtral / grok1
+  （共 8 个模型，已复制 ancestor 包并标记 verified-byte-identical-to-ancestor）
+- 例外：pangu、deepseekv3 的 equal_heads 不等于 ancestor（6.6 / 6.5），
+  因为它们的 groups 本来是 8 而 heads 16/8 → equal_heads 改变几何。
+
+baichuan2 parallel_tp1 卡点：
+- 参考 c13（ffn）与 anc ffn（gelu, 342-wide）算出的 p 相关性 ≈ 0
+  （corr -0.005），且 8×p 也对不上。
+- YAML 说 gated_linear_unit=True，但 ancestor shared_weight 的 fc1 是 342
+  （=fc2_in，非 gated 形状）。tp1 的 fc1 是 5472=2*2736，是 gated 形状。
+- 试过 chunk(2)/interleaved + silu/gelu 都不对 → baichuan2 的 gated 路径待解。
+
+manifest: verified 1374 / verified-byte-identical 110 / needs 476 / precision 192
