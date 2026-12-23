@@ -276,3 +276,26 @@ c12 = Σ_ranks core@Wp，c13 = Σ_ranks gelu@fc1@fc2，rope_pct=0.5）。
 注意：unist2 的 remote_transfer 在 48MB 以上会卡死，要 `split -b 12000000`
 拆片传，或把 tar.gz 拆成 <12MB 的分片。用 `--chunk_size 4000000` 传 12MB
 分片可以成功。
+
+## 2026-12-23 (3) chatglm3 5 变体完成 + ffn_scaled 卡点
+
+已通过（全部 4 包）：
+- config_num_query_groups_half 137/137 (9.57e-6)
+- parallel_tp1 139/139 (6.44e-6 baseline, 6.20e-6 preturb)
+- parallel_tp2 137/137 (5.96e-6 / 6.20e-6)
+- parallel_tp4 137/137 (7.15e-6 / 6.20e-6)
+- parallel_data_parallel_2 = parallel_tp1（0.0 逐位相同）
+- config_num_query_groups_1 139/139 (7.66e-6 / 7.15e-6)
+
+新规则：
+- tp2/tp4 的 logits 是 **vocab/TP 的分片**（32512=65024/2, 16256=65024/4），
+  不是 repeat。emit_var3 加 `no_logits_repeat=True`。
+- chatglm3 tp1/2/4 的 c1 用 NPU emb（vocab 65024），token 是全局 id
+  [5032,39706,24761,14473,35428,1358,20794,6819]（tp1/2/4 相同）。
+- nqg_1 的 c1 用 anc emb（8128），token 是 anc 的。
+
+未解：
+- chatglm3 config_ffn_hidden_size_scaled_0_75（ffn 2304→TP8→288/rank）：
+  node1 的 15 条全过（c12=8*c5@Wp_anc, c13=8*anc-ffn 均对），
+  node2 的 c12 对不上（lstsq 反解 M 与 anc/npu 的 proj 都无关）→ 与 qwen2 ffn2304 同样卡点。
+- qwen2 ffn2304 node2 同样卡住。
